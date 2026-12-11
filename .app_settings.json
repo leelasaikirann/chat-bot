@@ -1,0 +1,8 @@
+{
+  "provider": "groq",
+  "model_name": "qwen/qwen3.8-27b",
+  "privacy_mode": "schema_only",
+  "glossary": "NA",
+  "last_pbix_path": "",
+  "on_disk": true
+}

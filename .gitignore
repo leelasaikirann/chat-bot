@@ -1,0 +1,8 @@
+.venv/
+.env
+.app_settings.json
+.chat_sessions.json
+.chatbot.log
+__pycache__/
+*.pyc
+*.pbix

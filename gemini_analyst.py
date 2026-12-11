@@ -1,0 +1,544 @@
+"""Multi-provider LLM analyst (Gemini, Groq, OpenRouter, Ollama) and safe local Pandas execution."""
+
+from __future__ import annotations
+
+import ast
+import datetime
+import json
+import math
+import re
+from dataclasses import dataclass
+from typing import Any, Dict, List, Literal, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+import requests
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field
+
+DEFAULT_GEMINI_MODELS = [
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+]
+
+DEFAULT_MODELS_BY_PROVIDER: Dict[str, List[str]] = {
+    "gemini": DEFAULT_GEMINI_MODELS,
+    "groq": [
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
+    ],
+    "openrouter": [
+        "openrouter/free",
+        "meta-llama/llama-3.2-3b-instruct:free",
+    ],
+    "ollama": [
+        "qwen3.5:9b",
+        "qwen2.5-coder:7b",
+        "gemma4:12b",
+    ],
+}
+
+OPENAI_COMPAT_BASE_URLS: Dict[str, str] = {
+    "groq": "https://api.groq.com/openai/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "ollama": "http://localhost:11434/v1",
+}
+
+BLOCKED_CALL_NAMES = {
+    "eval",
+    "exec",
+    "compile",
+    "open",
+    "__import__",
+    "getattr",
+    "setattr",
+    "delattr",
+    "globals",
+    "locals",
+    "vars",
+    "dir",
+    "input",
+    "breakpoint",
+}
+
+SAFE_BUILTINS = {
+    "abs": abs,
+    "all": all,
+    "any": any,
+    "bool": bool,
+    "dict": dict,
+    "enumerate": enumerate,
+    "filter": filter,
+    "float": float,
+    "int": int,
+    "isinstance": isinstance,
+    "len": len,
+    "list": list,
+    "map": map,
+    "max": max,
+    "min": min,
+    "range": range,
+    "round": round,
+    "set": set,
+    "sorted": sorted,
+    "str": str,
+    "sum": sum,
+    "tuple": tuple,
+    "zip": zip,
+    "True": True,
+    "False": False,
+    "None": None,
+}
+
+
+class ChartSpec(BaseModel):
+    """Optional chart specification generated alongside tabular results."""
+
+    chart_type: Literal["none", "bar", "line", "area", "pie", "scatter"] = Field(
+        default="none",
+        description="Best visual for the result table, or 'none' if not chartable.",
+    )
+    x_col: str = Field(default="", description="Exact column name in `result` for the X axis or categories.")
+    y_col: str = Field(default="", description="Exact numeric column name in `result` for the Y axis or values.")
+    series_col: str = Field(
+        default="",
+        description="Optional column name in `result` used to split/color multiple series.",
+    )
+    title: str = Field(default="", description="Short descriptive chart title.")
+
+
+class QueryPlan(BaseModel):
+    """Structured response returned by the LLM for a user data question."""
+
+    needs_code: bool = Field(
+        description="True when Pandas computation is needed on the tables; False for pure metadata or schema questions."
+    )
+    python_code: str = Field(
+        default="",
+        description="Python/Pandas code using `tables` dict that assigns the final output to `result`.",
+    )
+    explanation: str = Field(
+        description="Short explanation of the approach, or direct answer if needs_code is False."
+    )
+    chart: Optional[ChartSpec] = Field(
+        default=None,
+        description="Optional chart configuration when `result` is a multi-row table.",
+    )
+
+
+@dataclass
+class AnalysisResult:
+    """Result of answering one user question."""
+
+    answer_text: str
+    python_code: str
+    result_data: Any
+    chart: Optional[ChartSpec] = None
+    error: Optional[str] = None
+
+
+def validate_safe_code(code: str) -> None:
+    """Validate LLM-generated Python code before executing locally."""
+    tree = ast.parse(code, mode="exec")
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            raise ValueError("Imports are not allowed in generated query code.")
+        if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
+            raise ValueError(f"Access to dunder attribute '{node.attr}' is blocked.")
+        if isinstance(node, ast.Name) and node.id.startswith("__"):
+            raise ValueError(f"Access to dunder name '{node.id}' is blocked.")
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in BLOCKED_CALL_NAMES:
+                raise ValueError(f"Call to '{node.func.id}' is blocked.")
+
+
+def execute_pandas_code(code: str, tables: Dict[str, pd.DataFrame]) -> Any:
+    """Execute validated Pandas code against loaded tables and return `result`."""
+    validate_safe_code(code)
+
+    local_tables = {name: df.copy(deep=False) for name, df in tables.items()}
+    env: Dict[str, Any] = {
+        "__builtins__": SAFE_BUILTINS,
+        "pd": pd,
+        "np": np,
+        "math": math,
+        "datetime": datetime,
+        "tables": local_tables,
+    }
+    exec(compile(ast.parse(code, mode="exec"), "<query>", "exec"), env, env)
+    if "result" not in env:
+        raise ValueError("Generated code did not assign a `result` variable.")
+    return env["result"]
+
+
+def format_result_preview(result: Any, max_rows: int = 30) -> str:
+    """Format a query result compactly for optional LLM summarization."""
+    if isinstance(result, pd.DataFrame):
+        total = len(result)
+        preview = result.head(max_rows).to_string(index=False)
+        if total > max_rows:
+            return f"DataFrame ({total} total rows, showing top {max_rows}):\n{preview}"
+        return f"DataFrame ({total} rows):\n{preview}"
+    if isinstance(result, pd.Series):
+        return format_result_preview(result.reset_index(), max_rows=max_rows)
+    return str(result)
+
+
+def parse_query_plan(raw_text: str) -> QueryPlan:
+    """Parse a QueryPlan from raw JSON or fenced markdown JSON text."""
+    text = raw_text.strip()
+    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
+    if fence_match:
+        text = fence_match.group(1)
+    else:
+        brace_start = text.find("{")
+        brace_end = text.rfind("}")
+        if brace_start != -1 and brace_end > brace_start:
+            text = text[brace_start : brace_end + 1]
+    data = json.loads(text)
+    return QueryPlan.model_validate(data)
+
+
+def list_available_models(api_key: str, provider: str = "gemini") -> List[str]:
+    """Fetch available models for a provider, falling back to defaults."""
+    models, _ = verify_and_list_models(api_key, provider=provider)
+    return models
+
+
+def verify_and_list_models(
+    api_key: str,
+    provider: str = "gemini",
+) -> Tuple[List[str], Optional[str]]:
+    """Verify credentials for the given provider and return (models, error)."""
+    defaults = list(DEFAULT_MODELS_BY_PROVIDER.get(provider, DEFAULT_GEMINI_MODELS))
+
+    if provider == "gemini":
+        try:
+            client = genai.Client(api_key=api_key)
+            names: List[str] = []
+            for model in client.models.list():
+                name = getattr(model, "name", "") or ""
+                methods = getattr(model, "supported_actions", None) or getattr(
+                    model, "supported_generation_methods", None
+                ) or []
+                short_name = name.removeprefix("models/")
+                if "gemini" in short_name.lower() and (
+                    not methods or any("generateContent" in m for m in methods)
+                ):
+                    names.append(short_name)
+            if not names:
+                return defaults, None
+            sorted_names = sorted(set(names))
+            prioritized = [m for m in defaults if m in sorted_names]
+            remaining = [m for m in sorted_names if m not in prioritized]
+            return prioritized + remaining, None
+        except Exception as exc:
+            return defaults, str(exc)
+
+    base_url = OPENAI_COMPAT_BASE_URLS.get(provider)
+    if not base_url:
+        return defaults, f"Unsupported provider: {provider}"
+
+    headers: Dict[str, str] = {}
+    if api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    try:
+        resp = requests.get(f"{base_url}/models", headers=headers, timeout=15)
+        if not resp.ok:
+            msg = _extract_http_error(resp)
+            return defaults, msg
+        payload = resp.json()
+        raw_ids = [item.get("id", "") for item in payload.get("data", []) if item.get("id")]
+
+        if provider == "openrouter":
+            free_ids = sorted(
+                {m for m in raw_ids if m == "openrouter/free" or m.endswith(":free")}
+            )
+            if "openrouter/free" in free_ids:
+                free_ids.remove("openrouter/free")
+                free_ids.insert(0, "openrouter/free")
+            elif raw_ids:
+                free_ids.insert(0, "openrouter/free")
+            return (free_ids or defaults), None
+
+        if provider == "groq":
+            # Exclude whisper/tts/guard models from chat dropdown.
+            chat_ids = sorted(
+                {
+                    m
+                    for m in raw_ids
+                    if not any(skip in m.lower() for skip in ("whisper", "guard", "orpheus"))
+                }
+            )
+            prioritized = [m for m in defaults if m in chat_ids]
+            remaining = [m for m in chat_ids if m not in prioritized]
+            return (prioritized + remaining) or defaults, None
+
+        return (sorted(set(raw_ids)) or defaults), None
+    except Exception as exc:
+        return defaults, str(exc)
+
+
+def _extract_http_error(resp: requests.Response) -> str:
+    try:
+        data = resp.json()
+        if isinstance(data, dict) and "error" in data:
+            err = data["error"]
+            if isinstance(err, dict):
+                return f"HTTP {resp.status_code}: {err.get('message', resp.text)}"
+            return f"HTTP {resp.status_code}: {err}"
+    except Exception:
+        pass
+    return f"HTTP {resp.status_code}: {resp.text[:300]}"
+
+
+def _build_planner_system_prompt(schema_prompt: str, glossary: str, include_json_schema: bool) -> str:
+    glossary_block = f"\n### BUSINESS NOTES / GLOSSARY\n{glossary.strip()}\n" if glossary.strip() else ""
+    json_block = ""
+    if include_json_schema:
+        json_block = """
+### OUTPUT FORMAT
+Respond ONLY with a valid JSON object matching these keys:
+{
+  "needs_code": true or false,
+  "python_code": "string of Python/Pandas code (empty string if needs_code is false)",
+  "explanation": "short explanation of the approach, or the direct answer if needs_code is false",
+  "chart": {
+    "chart_type": "none | bar | line | area | pie | scatter",
+    "x_col": "exact column name in result for X axis/labels",
+    "y_col": "exact numeric column name in result for Y axis/values",
+    "series_col": "optional grouping column name or empty string",
+    "title": "short chart title"
+  }
+}
+"""
+    return f"""You are a data analyst assistant answering questions about a Power BI model loaded into Python as a dictionary of Pandas DataFrames named `tables`.
+
+{schema_prompt}
+{glossary_block}
+### RULES FOR WRITING PYTHON CODE
+1. Do NOT use any `import` statements. `pd` (pandas), `np` (numpy), `math`, `datetime`, and `tables` are already available.
+2. Access tables via `tables["ExactTableName"]`.
+3. Do NOT modify the original DataFrames in place (avoid `inplace=True`).
+4. Assign your final answer (a DataFrame, Series, scalar number, or short string) to a variable named `result`.
+5. Keep column names clean and readable in `result` (use `.reset_index()` after groupby when returning a table).
+6. Handle date columns safely with `pd.to_datetime(..., errors="coerce")` if needed, and handle division by zero safely.
+7. If the user asks about DAX measures listed above, replicate that measure's calculation logic accurately in Pandas using the model relationships.
+8. If the question is purely about the model structure (for example, listing tables or measures), set `needs_code=false` and answer directly in `explanation`.
+9. Whenever `result` will be a table with 2 or more rows and at least one numeric column, populate `chart` with the best matching `chart_type`, `x_col`, `y_col`, and `title` (use `line` or `area` for time trends, `pie` for shares of 8 or fewer items, `scatter` for two numeric metrics, `bar` for category comparisons).
+{json_block}"""
+
+
+def _build_history_context(history: List[Dict[str, str]], max_turns: int = 4) -> str:
+    recent = history[-max_turns * 2 :]
+    if not recent:
+        return ""
+    lines = ["Recent conversation (questions and logic only, no raw data):"]
+    for msg in recent:
+        role = msg.get("role", "user")
+        content = msg.get("content", "")
+        code = msg.get("code", "")
+        lines.append(f"{role.upper()}: {content}")
+        if code:
+            lines.append(f"CODE USED:\n{code}")
+    return "\n".join(lines) + "\n\n"
+
+
+def _call_openai_compat(
+    provider: str,
+    api_key: str,
+    model_name: str,
+    system_prompt: str,
+    user_prompt: str,
+    expect_json: bool,
+    temperature: float,
+) -> str:
+    base_url = OPENAI_COMPAT_BASE_URLS[provider]
+    headers: Dict[str, str] = {"Content-Type": "application/json"}
+    if api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+    if provider == "openrouter":
+        headers["HTTP-Referer"] = "http://127.0.0.1:8000"
+        headers["X-Title"] = "Power BI Local Chatbot"
+
+    body: Dict[str, Any] = {
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": temperature,
+    }
+    if expect_json:
+        body["response_format"] = {"type": "json_object"}
+
+    resp = requests.post(f"{base_url}/chat/completions", headers=headers, json=body, timeout=90)
+    if not resp.ok and expect_json and resp.status_code == 400:
+        # Some OpenRouter :free or Ollama models reject response_format; retry without it.
+        body.pop("response_format", None)
+        resp = requests.post(f"{base_url}/chat/completions", headers=headers, json=body, timeout=90)
+
+    if not resp.ok:
+        raise RuntimeError(_extract_http_error(resp))
+
+    data = resp.json()
+    return data["choices"][0]["message"]["content"]
+
+
+def _generate_plan(
+    provider: str,
+    api_key: str,
+    model_name: str,
+    schema_prompt: str,
+    glossary: str,
+    user_prompt: str,
+) -> QueryPlan:
+    if provider == "gemini":
+        client = genai.Client(api_key=api_key)
+        system_prompt = _build_planner_system_prompt(schema_prompt, glossary, include_json_schema=False)
+        resp = client.models.generate_content(
+            model=model_name,
+            contents=user_prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=system_prompt,
+                response_mime_type="application/json",
+                response_schema=QueryPlan,
+                temperature=0.1,
+            ),
+        )
+        return QueryPlan.model_validate_json(resp.text)
+
+    system_prompt = _build_planner_system_prompt(schema_prompt, glossary, include_json_schema=True)
+    raw = _call_openai_compat(
+        provider=provider,
+        api_key=api_key,
+        model_name=model_name,
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        expect_json=True,
+        temperature=0.1,
+    )
+    return parse_query_plan(raw)
+
+
+def _generate_summary(
+    provider: str,
+    api_key: str,
+    model_name: str,
+    question: str,
+    result_data: Any,
+) -> str:
+    preview = format_result_preview(result_data)
+    summary_prompt = (
+        f"User question: {question}\n\n"
+        f"Computed result from local Power BI data:\n{preview}\n\n"
+        "Write a clear, concise answer directly addressing the question using only the numbers above."
+    )
+    if provider == "gemini":
+        client = genai.Client(api_key=api_key)
+        resp = client.models.generate_content(
+            model=model_name,
+            contents=summary_prompt,
+            config=types.GenerateContentConfig(temperature=0.2),
+        )
+        return resp.text.strip()
+
+    raw = _call_openai_compat(
+        provider=provider,
+        api_key=api_key,
+        model_name=model_name,
+        system_prompt="You summarize tabular query results clearly and concisely.",
+        user_prompt=summary_prompt,
+        expect_json=False,
+        temperature=0.2,
+    )
+    return raw.strip()
+
+
+def ask_question(
+    api_key: str,
+    model_name: str,
+    question: str,
+    schema_prompt: str,
+    tables: Dict[str, pd.DataFrame],
+    history: List[Dict[str, str]],
+    glossary: str = "",
+    schema_only_privacy: bool = True,
+    provider: str = "gemini",
+) -> AnalysisResult:
+    """Plan, execute locally, and optionally summarize a question against the PBIX model."""
+    history_context = _build_history_context(history)
+    user_prompt = f"{history_context}Current question: {question}"
+
+    plan = _generate_plan(
+        provider=provider,
+        api_key=api_key,
+        model_name=model_name,
+        schema_prompt=schema_prompt,
+        glossary=glossary,
+        user_prompt=user_prompt,
+    )
+    if not plan.needs_code or not plan.python_code.strip():
+        return AnalysisResult(
+            answer_text=plan.explanation,
+            python_code="",
+            result_data=None,
+        )
+
+    code = plan.python_code.strip()
+    result_data: Any = None
+
+    for attempt in range(2):
+        try:
+            result_data = execute_pandas_code(code, tables)
+            break
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            if attempt == 1:
+                return AnalysisResult(
+                    answer_text=f"Could not execute the generated query: {last_error}",
+                    python_code=code,
+                    result_data=None,
+                    error=last_error,
+                )
+            retry_prompt = (
+                f"{user_prompt}\n\n"
+                f"Your previous Python code failed with this error:\n{last_error}\n\n"
+                f"Previous code:\n{code}\n\n"
+                "Fix the code using only the available `tables`, `pd`, `np`, `math`, and `datetime`."
+            )
+            plan = _generate_plan(
+                provider=provider,
+                api_key=api_key,
+                model_name=model_name,
+                schema_prompt=schema_prompt,
+                glossary=glossary,
+                user_prompt=retry_prompt,
+            )
+            code = plan.python_code.strip()
+
+    if schema_only_privacy:
+        return AnalysisResult(
+            answer_text=plan.explanation,
+            python_code=code,
+            result_data=result_data,
+            chart=plan.chart,
+        )
+
+    summary = _generate_summary(
+        provider=provider,
+        api_key=api_key,
+        model_name=model_name,
+        question=question,
+        result_data=result_data,
+    )
+    return AnalysisResult(
+        answer_text=summary,
+        python_code=code,
+        result_data=result_data,
+        chart=plan.chart,
+    )
