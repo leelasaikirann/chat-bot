@@ -1,1 +1,493 @@
+"""Unit and API tests for the local Power BI chatbot."""
 
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from chat_store import ChatStore
+from gemini_analyst import (
+    ChartSpec,
+    ask_question,
+    execute_pandas_code,
+    format_result_preview,
+    parse_query_plan,
+    validate_safe_code,
+)
+from pbix_loader import build_schema_prompt, is_auto_date_table, load_pbix
+from server import app, serialize_result, state
+from settings_store import (
+    AppPreferences,
+    load_all_api_keys,
+    load_api_key,
+    load_preferences,
+    mask_api_key,
+    save_api_key_to_env,
+    save_preferences,
+)
+
+
+class TestGeminiAnalystSafetyAndExecution(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tables = {
+            "Sales": pd.DataFrame(
+                {
+                    "Region": ["East", "West", "East"],
+                    "Revenue": [100.0, 250.0, 50.0],
+                }
+            )
+        }
+
+    def test_blocks_imports_and_dangerous_calls(self) -> None:
+        bad_snippets = [
+            "import os\nresult = 1",
+            "from pathlib import Path\nresult = 1",
+            "result = open('secret.txt').read()",
+            "result = ().__class__.__bases__",
+            "result = eval('1 + 1')",
+        ]
+        for snippet in bad_snippets:
+            with self.subTest(snippet=snippet):
+                with self.assertRaises(ValueError):
+                    validate_safe_code(snippet)
+
+    def test_executes_valid_pandas_query(self) -> None:
+        code = (
+            'df = tables["Sales"]\n'
+            'result = df.groupby("Region", as_index=False)["Revenue"].sum()'
+        )
+        res = execute_pandas_code(code, self.tables)
+        self.assertIsInstance(res, pd.DataFrame)
+        east_rev = res.loc[res["Region"] == "East", "Revenue"].iloc[0]
+        self.assertEqual(east_rev, 150.0)
+
+    def test_requires_result_variable(self) -> None:
+        with self.assertRaises(ValueError):
+            execute_pandas_code('x = tables["Sales"].shape[0]', self.tables)
+
+    def test_format_result_preview_without_tabulate(self) -> None:
+        preview = format_result_preview(self.tables["Sales"])
+        self.assertIn("Region", preview)
+        self.assertIn("East", preview)
+
+    def test_parse_query_plan_fenced_and_raw_json(self) -> None:
+        fenced = 'Here is the plan:\n```json\n{"needs_code": true, "python_code": "result = 42", "explanation": "Answer"}\n```'
+        plan = parse_query_plan(fenced)
+        self.assertTrue(plan.needs_code)
+        self.assertEqual(plan.python_code, "result = 42")
+
+    def test_ask_question_openai_compat_provider_mock(self) -> None:
+        from unittest.mock import patch
+
+        fake_json = '{"needs_code": true, "python_code": "result = float(tables[\\"Sales\\"][\\"Revenue\\"].sum())", "explanation": "Summed Revenue."}'
+        with patch("gemini_analyst._call_openai_compat", return_value=fake_json):
+            res = ask_question(
+                api_key="gsk_test_key",
+                model_name="openai/gpt-oss-120b",
+                question="What is total revenue?",
+                schema_prompt="Table Sales (Region, Revenue)",
+                tables=self.tables,
+                history=[],
+                schema_only_privacy=True,
+                provider="groq",
+            )
+        self.assertEqual(res.result_data, 400.0)
+        self.assertIsNone(res.error)
+
+
+class TestSchemaPrompt(unittest.TestCase):
+    def test_metadata_only_excludes_row_values(self) -> None:
+        tables = {
+            "Sales": pd.DataFrame({"Customer": ["SecretCustomerXYZ"], "Amount": [99999]})
+        }
+        schema_df = pd.DataFrame(
+            [
+                {"TableName": "Sales", "ColumnName": "Customer", "PandasDataType": "object"},
+                {"TableName": "Sales", "ColumnName": "Amount", "PandasDataType": "int64"},
+            ]
+        )
+        rel_df = pd.DataFrame(
+            [
+                {
+                    "FromTableName": "Sales",
+                    "FromColumnName": "Customer",
+                    "ToTableName": "Customers",
+                    "ToColumnName": "Name",
+                    "Cardinality": "ManyToOne",
+                    "IsActive": True,
+                }
+            ]
+        )
+        measures_df = pd.DataFrame(
+            [
+                {
+                    "TableName": "Sales",
+                    "Name": "Total Revenue",
+                    "Expression": "SUM(Sales[Amount])",
+                }
+            ]
+        )
+        prompt = build_schema_prompt(
+            tables=tables,
+            schema_df=schema_df,
+            relationships_df=rel_df,
+            measures_df=measures_df,
+            calc_columns_df=pd.DataFrame(),
+        )
+        self.assertIn("Table `Sales` (1 rows):", prompt)
+        self.assertIn("[Total Revenue]", prompt)
+        self.assertIn("Sales.Customer -> Customers.Name", prompt)
+        self.assertNotIn("SecretCustomerXYZ", prompt)
+        self.assertNotIn("99999", prompt)
+
+    def test_filters_hidden_auto_date_tables_on_load(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        self.assertTrue(is_auto_date_table("LocalDateTable_1234"))
+        self.assertTrue(is_auto_date_table("DateTableTemplate_abcd"))
+        self.assertFalse(is_auto_date_table("Sales"))
+
+        fake_pbix = MagicMock()
+        fake_pbix.tables = [
+            "Sales",
+            "LocalDateTable_abc",
+            "DateTableTemplate_xyz",
+        ]
+        fake_pbix.get_table.side_effect = lambda name: pd.DataFrame({"Col": [1, 2]})
+        fake_pbix.schema = pd.DataFrame(
+            [
+                {"TableName": "Sales", "ColumnName": "Col", "PandasDataType": "int64"},
+                {"TableName": "LocalDateTable_abc", "ColumnName": "Date", "PandasDataType": "datetime64[ns]"},
+            ]
+        )
+        fake_pbix.relationships = pd.DataFrame(
+            [
+                {
+                    "FromTableName": "Sales",
+                    "FromColumnName": "Date",
+                    "ToTableName": "LocalDateTable_abc",
+                    "ToColumnName": "Date",
+                    "IsActive": True,
+                }
+            ]
+        )
+        fake_pbix.dax_measures = pd.DataFrame()
+        fake_pbix.dax_columns = pd.DataFrame()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dummy_path = Path(tmpdir) / "demo.pbix"
+            dummy_path.write_bytes(b"fake")
+            with patch("pbix_loader.PBIXRay", return_value=fake_pbix):
+                loaded = load_pbix(dummy_path)
+
+        self.assertEqual(list(loaded.tables.keys()), ["Sales"])
+        self.assertNotIn("LocalDateTable_abc", loaded.schema_prompt)
+        self.assertNotIn("DateTableTemplate_xyz", loaded.schema_prompt)
+
+
+class TestSettingsStore(unittest.TestCase):
+    def test_save_and_load_env_and_mask(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_path = Path(tmpdir) / ".env"
+            env_path.write_text("OTHER_VAR=hello\n", encoding="utf-8")
+            save_api_key_to_env("AIzaTestSecretCpPQ", env_path=env_path)
+            content = env_path.read_text(encoding="utf-8")
+            self.assertIn("OTHER_VAR=hello", content)
+            self.assertIn("GEMINI_API_KEY=AIzaTestSecretCpPQ", content)
+            self.assertEqual(load_api_key(env_path=env_path), "AIzaTestSecretCpPQ")
+            save_api_key_to_env("gsk_GroqTest1234", env_path=env_path, provider="groq")
+            all_keys = load_all_api_keys(env_path=env_path)
+            self.assertEqual(all_keys["gemini"], "AIzaTestSecretCpPQ")
+            self.assertEqual(all_keys["groq"], "gsk_GroqTest1234")
+            self.assertEqual(mask_api_key("AIzaTestSecretCpPQ"), "...CpPQ")
+
+    def test_save_and_load_preferences(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pref_path = Path(tmpdir) / ".app_settings.json"
+            prefs = AppPreferences(
+                provider="groq",
+                model_name="openai/gpt-oss-120b",
+                privacy_mode="full_summary",
+                glossary="Use NetSales",
+                last_pbix_path="C:\\data\\sales.pbix",
+                on_disk=True,
+            )
+            save_preferences(prefs, settings_path=pref_path)
+            loaded = load_preferences(settings_path=pref_path)
+            self.assertEqual(loaded, prefs)
+
+
+class TestServerSerializationAndEndpoints(unittest.TestCase):
+    def test_serialize_dataframe_with_nan_and_timestamp(self) -> None:
+        df = pd.DataFrame(
+            {
+                "Category": ["A", "B"],
+                "Total": [np.float64(12.5), np.nan],
+            }
+        )
+        payload = serialize_result(df)
+        self.assertIsNotNone(payload)
+        self.assertEqual(payload["kind"], "table")
+        self.assertIsNotNone(payload["chart"])
+        self.assertEqual(payload["chart"]["chart_type"], "bar")
+        self.assertEqual(payload["chart"]["x_col"], "Category")
+        self.assertEqual(payload["chart"]["y_col"], "Total")
+        self.assertEqual(payload["rows"][0], ["A", 12.5])
+        self.assertEqual(payload["rows"][1], ["B", None])
+
+    def test_serialize_respects_chart_spec_and_skips_single_row(self) -> None:
+        df = pd.DataFrame(
+            {
+                "Month": ["2026-01", "2026-02"],
+                "Revenue": [100.0, 140.0],
+                "Region": ["East", "West"],
+            }
+        )
+        spec = ChartSpec(
+            chart_type="line",
+            x_col="month",
+            y_col="revenue",
+            series_col="region",
+            title="Monthly Revenue",
+        )
+        payload = serialize_result(df, chart_spec=spec)
+        self.assertEqual(payload["chart"]["chart_type"], "line")
+        self.assertEqual(payload["chart"]["x_col"], "Month")
+        self.assertEqual(payload["chart"]["y_col"], "Revenue")
+        self.assertEqual(payload["chart"]["series_col"], "Region")
+        self.assertEqual(payload["chart"]["title"], "Monthly Revenue")
+
+        single_row = serialize_result(df.head(1))
+        self.assertIsNone(single_row["chart"])
+
+    def test_serialize_decimal_and_numeric_strings_chartable(self) -> None:
+        from decimal import Decimal
+
+        df = pd.DataFrame(
+            {
+                "Opponent": ["Australia", "England"],
+                "Runs": [Decimal("1,250".replace(",", "")), Decimal("980")],
+                "FormattedAvg": ["52.5", "41.0"],
+            }
+        )
+        payload = serialize_result(df)
+        self.assertIsNotNone(payload["chart"])
+        self.assertEqual(payload["chart"]["x_col"], "Opponent")
+        self.assertEqual(payload["chart"]["y_col"], "Runs")
+        self.assertEqual(payload["rows"][0][1], 1250.0)
+
+    def test_serialize_scalar_types(self) -> None:
+        self.assertEqual(serialize_result(True), {"kind": "text", "value": "True"})
+        self.assertEqual(
+            serialize_result(np.int64(42)),
+            {"kind": "number", "value": 42, "is_float": False},
+        )
+
+    def test_status_endpoint_never_exposes_full_key(self) -> None:
+        prev_keys = dict(state.api_keys)
+        prev_provider = state.prefs.provider
+        try:
+            state.prefs.provider = "gemini"
+            state.api_keys["gemini"] = "AIzaSuperSecretKey1234"
+            client = TestClient(app)
+            resp = client.get("/api/status")
+            self.assertEqual(resp.status_code, 200)
+            body = resp.json()
+            self.assertTrue(body["has_api_key"])
+            self.assertEqual(body["masked_api_key"], "...1234")
+            self.assertIn("stale", body)
+            self.assertNotIn("AIzaSuperSecretKey1234", resp.text)
+
+            index_resp = client.get("/")
+            self.assertEqual(index_resp.status_code, 200)
+            self.assertIn("Power BI Chatbot", index_resp.text)
+        finally:
+            state.api_keys = prev_keys
+            state.prefs.provider = prev_provider
+
+
+class TestChatStoreAndEditFlow(unittest.TestCase):
+    def test_chat_store_persistence_switch_edit_and_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store_path = Path(tmpdir) / ".chat_sessions.json"
+            store = ChatStore(file_path=store_path)
+            first_id = store.active_chat_id
+
+            store.append_turn(
+                question="Total runs by year",
+                assistant_payload={"answer_text": "Here are the totals.", "python_code": "result = 1"},
+                pbix_file="007.pbix",
+            )
+            store.append_turn(
+                question="Show top 5 opponents",
+                assistant_payload={"answer_text": "Top 5 opponents.", "python_code": "result = 2"},
+                pbix_file="007.pbix",
+            )
+            self.assertEqual(len(store.get_active_session()["messages"]), 4)
+
+            # Create a second session, then switch back and reload from disk.
+            second = store.create_session(pbix_file="007.pbix")
+            self.assertNotEqual(second["id"], first_id)
+            store.append_turn(
+                question="Strike rate overall",
+                assistant_payload={"answer_text": "88.5"},
+                pbix_file="007.pbix",
+            )
+
+            reloaded = ChatStore(file_path=store_path)
+            self.assertEqual(len(reloaded.sessions), 2)
+            selected = reloaded.select_session(first_id)
+            self.assertIsNotNone(selected)
+            self.assertEqual(len(selected["messages"]), 4)
+
+            # Simulate editing the 2nd user message (index 2).
+            reloaded.truncate_active_from(2)
+            self.assertEqual(len(reloaded.get_active_session()["messages"]), 2)
+            reloaded.append_turn(
+                question="Show top 10 opponents",
+                assistant_payload={"answer_text": "Top 10 opponents."},
+                pbix_file="007.pbix",
+            )
+            msgs = reloaded.get_active_session()["messages"]
+            self.assertEqual(len(msgs), 4)
+            self.assertEqual(msgs[2]["content"], "Show top 10 opponents")
+
+            reloaded.delete_session(first_id)
+            self.assertEqual(len(reloaded.sessions), 1)
+
+    def test_chat_edit_endpoint_and_sessions(self) -> None:
+        from unittest.mock import patch
+        from gemini_analyst import AnalysisResult
+        from pbix_loader import LoadedModel
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            prev_store = state.chat_store
+            prev_model = state.loaded_model
+            prev_keys = dict(state.api_keys)
+            prev_provider = state.prefs.provider
+            try:
+                state.chat_store = ChatStore(file_path=Path(tmpdir) / ".chat_sessions.json")
+                state.prefs.provider = "groq"
+                state.api_keys["groq"] = "gsk_test"
+                state.loaded_model = LoadedModel(
+                    file_name="demo.pbix",
+                    tables={"Sales": pd.DataFrame({"Region": ["East", "West"], "Rev": [10, 20]})},
+                    schema_df=pd.DataFrame(),
+                    relationships_df=pd.DataFrame(),
+                    measures_df=pd.DataFrame(),
+                    calc_columns_df=pd.DataFrame(),
+                    schema_prompt="Table Sales",
+                )
+
+                client = TestClient(app)
+                with patch(
+                    "server.ask_question",
+                    return_value=AnalysisResult(
+                        answer_text="Answer 1",
+                        python_code="result = 30",
+                        result_data=30,
+                    ),
+                ):
+                    r1 = client.post("/api/chat", json={"question": "First question"})
+                    self.assertEqual(r1.status_code, 200)
+                    self.assertEqual(r1.json()["user_message_index"], 0)
+
+                with patch(
+                    "server.ask_question",
+                    return_value=AnalysisResult(
+                        answer_text="Edited answer",
+                        python_code="result = 20",
+                        result_data=20,
+                        follow_ups=["Break down by Region", "Compare top categories"],
+                    ),
+                ):
+                    r2 = client.post(
+                        "/api/chat",
+                        json={"question": "Edited first question", "edit_index": 0},
+                    )
+                    self.assertEqual(r2.status_code, 200)
+                    self.assertEqual(r2.json()["user_message_index"], 0)
+                    self.assertEqual(
+                        r2.json()["follow_ups"],
+                        ["Break down by Region", "Compare top categories"],
+                    )
+
+                chats_resp = client.get("/api/chats").json()
+                self.assertEqual(len(chats_resp["active_messages"]), 2)
+                self.assertEqual(chats_resp["active_messages"][0]["content"], "Edited first question")
+                self.assertEqual(
+                    chats_resp["active_messages"][1]["follow_ups"],
+                    ["Break down by Region", "Compare top categories"],
+                )
+            finally:
+                state.chat_store = prev_store
+                state.loaded_model = prev_model
+                state.api_keys = prev_keys
+                state.prefs.provider = prev_provider
+
+
+class TestAuthAndCloudMode(unittest.TestCase):
+    def test_health_and_password_auth_flow(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {"APP_PASSWORD": "team-secret", "CLOUD_MODE": ""}, clear=False):
+            client = TestClient(app)
+            self.assertEqual(client.get("/api/health").status_code, 200)
+
+            auth_st = client.get("/api/auth/status").json()
+            self.assertTrue(auth_st["auth_required"])
+            self.assertFalse(auth_st["authenticated"])
+
+            self.assertEqual(client.get("/api/status").status_code, 401)
+            self.assertEqual(client.post("/api/auth/login", json={"password": "wrong"}).status_code, 401)
+
+            ok_login = client.post("/api/auth/login", json={"password": "team-secret"})
+            self.assertEqual(ok_login.status_code, 200)
+            self.assertEqual(client.get("/api/status").status_code, 200)
+
+            client.post("/api/auth/logout")
+            self.assertEqual(client.get("/api/status").status_code, 401)
+
+    def test_cloud_mode_blocks_local_paths_shutdown_and_ollama(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {"APP_PASSWORD": "", "CLOUD_MODE": "true"}, clear=False):
+            client = TestClient(app)
+            status = client.get("/api/status").json()
+            self.assertTrue(status["cloud_mode"])
+            self.assertNotIn("ollama", status["providers"])
+            self.assertEqual(client.post("/api/shutdown").status_code, 403)
+            self.assertEqual(client.post("/api/restart").status_code, 403)
+            self.assertEqual(
+                client.post("/api/pbix/load-path", json={"file_path": "C:\\test.pbix"}).status_code,
+                403,
+            )
+
+    def test_default_provider_prefers_groq_from_env(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing_prefs = Path(tmpdir) / "missing.json"
+            with patch.dict(
+                os.environ,
+                {"GROQ_API_KEY": "gsk_env_123", "GEMINI_API_KEY": ""},
+                clear=False,
+            ):
+                prefs = load_preferences(settings_path=missing_prefs)
+                self.assertEqual(prefs.provider, "groq")
+                self.assertEqual(prefs.model_name, "openai/gpt-oss-120b")
+
+
+if __name__ == "__main__":
+    unittest.main()
