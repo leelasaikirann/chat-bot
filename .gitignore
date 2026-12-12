@@ -1,0 +1,15 @@
+.venv/
+.env
+.app_settings.json
+.chat_sessions.json
+.chatbot.log
+.server_out.log
+chatbot.log
+backups/
+data/
+Python_Proj100 1/
+Python_Proj100 1.zip
+__pycache__/
+*.pyc
+*.pbix
+*.log
