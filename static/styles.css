@@ -455,8 +455,8 @@ textarea:focus {
 }
 
 .tab-bar {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+  display: flex;
+  flex-wrap: wrap;
   background: var(--surface);
   border: var(--border-thin);
   padding: 3px;
@@ -465,6 +465,8 @@ textarea:focus {
 }
 
 .tab-btn {
+  flex: 1 1 0;
+  white-space: nowrap;
   border: none;
   background: transparent;
   border-radius: var(--radius);

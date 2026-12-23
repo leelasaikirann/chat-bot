@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;700&family=Space+Mono:wght@400;700&family=Syne:wght@700;800&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=9" />
+  <link rel="stylesheet" href="/static/styles.css?v=10" />
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -58,7 +58,7 @@
               <line x1="9" y1="3" x2="9" y2="21"></line>
             </svg>
           </button>
-          <span id="header-file-pill" class="pill pill-muted">No .pbix loaded</span>
+          <span id="header-file-pill" class="pill pill-muted">No model loaded</span>
           <span id="header-privacy-pill" class="pill pill-safe">Schema-only</span>
         </div>
         <div class="topbar-actions">
@@ -69,6 +69,7 @@
             <span id="theme-icon">☾</span>
           </button>
           <button id="clear-chat-btn" type="button" class="btn btn-secondary btn-sm">Clear Chat</button>
+          <span id="header-user-pill" class="pill pill-muted hidden"></span>
           <button id="logout-btn" type="button" class="btn btn-secondary btn-sm hidden">Logout</button>
           <button id="stop-server-btn" type="button" class="btn btn-danger-outline btn-sm">Stop App</button>
         </div>
@@ -210,10 +211,11 @@
 
         <section class="panel">
           <div class="panel-title">
-            <span class="step-num">3</span> Power BI File (.pbix)
+            <span class="step-num">3</span> Power BI Model
           </div>
           <div class="tab-bar">
-            <button type="button" class="tab-btn active" data-tab="upload">Browse / Drop</button>
+            <button type="button" class="tab-btn active" data-tab="upload">Upload .pbix</button>
+            <button type="button" class="tab-btn" data-tab="pbi">Power BI Service</button>
             <button type="button" class="tab-btn" data-tab="path">Local Path</button>
           </div>
 
@@ -230,6 +232,39 @@
             <button id="upload-pbix-btn" type="button" class="btn btn-primary full-width">Load Selected File</button>
           </div>
 
+          <div id="tab-pbi" class="tab-pane hidden">
+            <div id="pbi-env-banner" class="stack-sm hidden">
+              <div class="status-pill status-ok">
+                <span class="dot"></span>
+                <span>Using server Azure credentials (<strong id="pbi-masked-client"></strong>)</span>
+              </div>
+              <button id="pbi-override-btn" type="button" class="btn btn-secondary btn-sm">Use different Azure app</button>
+            </div>
+
+            <div id="pbi-creds-box" class="stack-sm">
+              <label class="field-label" for="pbi-tenant-input">Tenant ID</label>
+              <input id="pbi-tenant-input" type="text" placeholder="Directory (tenant) ID..." autocomplete="off" />
+              <label class="field-label" for="pbi-client-input">Client ID</label>
+              <input id="pbi-client-input" type="text" placeholder="Application (client) ID..." autocomplete="off" />
+              <label class="field-label" for="pbi-secret-input">Client Secret</label>
+              <input id="pbi-secret-input" type="password" placeholder="Client secret value..." autocomplete="off" />
+            </div>
+
+            <button id="pbi-load-workspaces-btn" type="button" class="btn btn-secondary full-width">Load Workspaces</button>
+
+            <div id="pbi-picker-box" class="stack-sm hidden">
+              <label class="field-label" for="pbi-workspace-select">Workspace</label>
+              <div class="select-wrap">
+                <select id="pbi-workspace-select"></select>
+              </div>
+              <label class="field-label" for="pbi-dataset-select">Semantic Model</label>
+              <div class="select-wrap">
+                <select id="pbi-dataset-select"></select>
+              </div>
+              <button id="pbi-connect-btn" type="button" class="btn btn-primary full-width">Connect Semantic Model</button>
+            </div>
+          </div>
+
           <div id="tab-path" class="tab-pane hidden">
             <input
               id="pbix-path-input"
@@ -239,9 +274,9 @@
             <button id="load-path-btn" type="button" class="btn btn-primary full-width">Load from Path</button>
           </div>
 
-          <label class="checkbox-row">
+          <label id="on-disk-row" class="checkbox-row">
             <input id="on-disk-checkbox" type="checkbox" />
-            <span>Low memory mode (for large files)</span>
+            <span>Low memory mode (for large .pbix files)</span>
           </label>
           <div id="pbix-feedback" class="feedback hidden"></div>
 
@@ -302,10 +337,19 @@
       <div class="modal-header">
         <div>
           <h2 id="login-modal-title">Team Sign In</h2>
-          <p class="modal-subtitle">Enter the app password to access the Power BI chatbot</p>
+          <p id="login-modal-subtitle" class="modal-subtitle">Sign in to open your private Power BI workspace</p>
         </div>
       </div>
       <form id="login-form" class="modal-body">
+        <div id="login-username-row" class="stack-sm">
+          <label class="field-label" for="login-username-input">Username</label>
+          <input
+            id="login-username-input"
+            type="text"
+            placeholder="Enter username..."
+            autocomplete="username"
+          />
+        </div>
         <label class="field-label" for="login-password-input">Password</label>
         <input
           id="login-password-input"
@@ -322,6 +366,6 @@
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
-  <script src="/static/app.js?v=9"></script>
+  <script src="/static/app.js?v=10"></script>
 </body>
 </html>

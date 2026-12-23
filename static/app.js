@@ -29,9 +29,13 @@ const els = {
   saveKeyBtn: document.getElementById("save-key-btn"),
   keyFeedback: document.getElementById("key-feedback"),
   pathTabBtn: document.querySelector('.tab-btn[data-tab="path"]'),
+  pbiTabBtn: document.querySelector('.tab-btn[data-tab="pbi"]'),
+  headerUserPill: document.getElementById("header-user-pill"),
   logoutBtn: document.getElementById("logout-btn"),
   loginModal: document.getElementById("login-modal"),
   loginForm: document.getElementById("login-form"),
+  loginUsernameRow: document.getElementById("login-username-row"),
+  loginUsernameInput: document.getElementById("login-username-input"),
   loginPasswordInput: document.getElementById("login-password-input"),
   loginFeedback: document.getElementById("login-feedback"),
   loginSubmitBtn: document.getElementById("login-submit-btn"),
@@ -40,7 +44,21 @@ const els = {
   privacyRadios: document.querySelectorAll('input[name="privacy_mode"]'),
   tabBtns: document.querySelectorAll(".tab-btn"),
   tabUpload: document.getElementById("tab-upload"),
+  tabPbi: document.getElementById("tab-pbi"),
   tabPath: document.getElementById("tab-path"),
+  pbiEnvBanner: document.getElementById("pbi-env-banner"),
+  pbiMaskedClient: document.getElementById("pbi-masked-client"),
+  pbiOverrideBtn: document.getElementById("pbi-override-btn"),
+  pbiCredsBox: document.getElementById("pbi-creds-box"),
+  pbiTenantInput: document.getElementById("pbi-tenant-input"),
+  pbiClientInput: document.getElementById("pbi-client-input"),
+  pbiSecretInput: document.getElementById("pbi-secret-input"),
+  pbiLoadWorkspacesBtn: document.getElementById("pbi-load-workspaces-btn"),
+  pbiPickerBox: document.getElementById("pbi-picker-box"),
+  pbiWorkspaceSelect: document.getElementById("pbi-workspace-select"),
+  pbiDatasetSelect: document.getElementById("pbi-dataset-select"),
+  pbiConnectBtn: document.getElementById("pbi-connect-btn"),
+  onDiskRow: document.getElementById("on-disk-row"),
   dropZone: document.getElementById("drop-zone"),
   pbixFileInput: document.getElementById("pbix-file-input"),
   filePickLabel: document.getElementById("file-pick-label"),
@@ -82,6 +100,8 @@ const PROVIDER_HINTS = {
 };
 
 let appState = {
+  username: "",
+  usersMode: false,
   provider: "gemini",
   providers: {},
   hasApiKey: false,
@@ -90,6 +110,8 @@ let appState = {
   messageCount: 0,
   currentMessages: [],
   pinnedItems: loadPinnedItems(),
+  pbiConfigured: false,
+  pbiOverride: false,
   busy: false,
 };
 
@@ -278,9 +300,22 @@ function updateSidebarStatus() {
     if (appState.loadedModel) {
       els.sidebarStatusText.textContent = `${pLabel} · ${appState.loadedModel.file_name}`;
     } else if (appState.hasApiKey) {
-      els.sidebarStatusText.textContent = `${pLabel} · No .pbix loaded`;
+      els.sidebarStatusText.textContent = `${pLabel} · No model loaded`;
     } else {
       els.sidebarStatusText.textContent = "Setup needed";
+    }
+  }
+}
+
+function setHeaderUser(username) {
+  appState.username = username || "";
+  if (els.headerUserPill) {
+    if (username) {
+      els.headerUserPill.textContent = `@${username}`;
+      els.headerUserPill.classList.remove("hidden");
+    } else {
+      els.headerUserPill.textContent = "";
+      els.headerUserPill.classList.add("hidden");
     }
   }
 }
@@ -289,27 +324,31 @@ function renderLoadedModel(model) {
   appState.loadedModel = model;
   if (!model) {
     els.modelOverview.classList.add("hidden");
-    els.headerFilePill.textContent = "No .pbix loaded";
+    els.headerFilePill.textContent = "No model loaded";
     els.headerFilePill.className = "pill pill-muted";
     els.starterPrompts.classList.add("hidden");
     els.emptySetupActions?.classList.remove("hidden");
     if (els.emptyStateSubtitle) {
       els.emptyStateSubtitle.innerHTML =
-        "Your <code>.pbix</code> model is queried locally on your machine using <code>pbixray</code> and Pandas. Open Settings to connect your API key and load a file.";
+        "Connect a Power BI Service semantic model or load a <code>.pbix</code> file in Settings to begin.";
     }
     updateComposerState();
     updateSidebarStatus();
     return;
   }
 
-  els.loadedFileName.textContent = model.file_name;
+  const isService = model.source_type === "pbi_service";
+  els.loadedFileName.textContent = isService
+    ? `${model.file_name} (Power BI Service)`
+    : model.file_name;
   els.loadedCounts.textContent = `${model.tables.length} tables, ${model.measures.length} measures`;
 
   const lines = [];
   model.tables.forEach((t) => {
-    lines.push(
-      `<div><strong>${escapeHtml(t.name)}</strong>: ${t.rows.toLocaleString()} rows, ${t.cols} cols</div>`
-    );
+    const counts = t.rows === null || t.rows === undefined
+      ? `${t.cols} cols`
+      : `${Number(t.rows).toLocaleString()} rows, ${t.cols} cols`;
+    lines.push(`<div><strong>${escapeHtml(t.name)}</strong>: ${counts}</div>`);
   });
   if (model.measures.length > 0) {
     lines.push(
@@ -319,14 +358,14 @@ function renderLoadedModel(model) {
   els.modelDetailsList.innerHTML = lines.join("");
   els.modelOverview.classList.remove("hidden");
 
-  els.headerFilePill.textContent = model.file_name;
+  els.headerFilePill.textContent = isService ? `${model.file_name} (Live)` : model.file_name;
   els.headerFilePill.className = "pill pill-loaded";
   els.starterPrompts.classList.remove("hidden");
   els.emptySetupActions?.classList.add("hidden");
   if (els.emptyStateSubtitle) {
-    els.emptyStateSubtitle.innerHTML = `<code>${escapeHtml(
-      model.file_name
-    )}</code> is ready. Ask a question below or pick a starter prompt.`;
+    els.emptyStateSubtitle.innerHTML = isService
+      ? `Connected to live semantic model <code>${escapeHtml(model.file_name)}</code>. Ask a question below or pick a starter prompt.`
+      : `<code>${escapeHtml(model.file_name)}</code> is ready. Ask a question below or pick a starter prompt.`;
   }
   updateComposerState();
   updateSidebarStatus();
@@ -337,7 +376,7 @@ function updateComposerState() {
   els.questionInput.disabled = !ready;
   els.sendBtn.disabled = !ready || !els.questionInput.value.trim();
   if (!appState.loadedModel) {
-    els.questionInput.placeholder = "Open Settings to load a .pbix file...";
+    els.questionInput.placeholder = "Open Settings to connect Power BI or load a .pbix file...";
   } else if (!appState.hasApiKey) {
     els.questionInput.placeholder = "Open Settings to save your API key...";
   } else {
@@ -812,6 +851,7 @@ function renderMessages(messages) {
         {
           answer_text: msg.content || "",
           python_code: msg.python_code || "",
+          query_language: msg.query_language || "python",
           result: msg.result || null,
           default_view: msg.default_view || "numbers",
           follow_ups: msg.follow_ups || [],
@@ -1131,15 +1171,16 @@ function appendAssistantMessage(data, msgIndex, isThinking = false) {
       const details = document.createElement("details");
       details.className = "code-details";
 
+      const isDax = data.query_language === "dax";
       const summary = document.createElement("summary");
-      summary.textContent = "Generated Python / Pandas code";
+      summary.textContent = isDax ? "Generated DAX query" : "Generated Python / Pandas code";
 
       const wrap = document.createElement("div");
       wrap.className = "code-block-wrap";
 
       const pre = document.createElement("pre");
       const code = document.createElement("code");
-      code.className = "language-python";
+      code.className = isDax ? "language-sql" : "language-python";
       code.textContent = data.python_code;
       pre.appendChild(code);
 
@@ -1259,14 +1300,64 @@ async function waitForRestartAndReload() {
 }
 
 function showLoginModal() {
+  if (els.loginUsernameInput) {
+    els.loginUsernameInput.placeholder = appState.usersMode
+      ? "Enter your username..."
+      : "Your name (optional)...";
+  }
   els.loginModal?.classList.remove("hidden");
-  setTimeout(() => els.loginPasswordInput?.focus(), 50);
+  setTimeout(() => {
+    if (els.loginUsernameInput) {
+      els.loginUsernameInput.focus();
+    } else {
+      els.loginPasswordInput?.focus();
+    }
+  }, 50);
 }
 
 function hideLoginModal() {
   els.loginModal?.classList.add("hidden");
+  if (els.loginUsernameInput) els.loginUsernameInput.value = "";
   if (els.loginPasswordInput) els.loginPasswordInput.value = "";
   hideFeedback(els.loginFeedback);
+}
+
+function resetWorkspaceToBlank() {
+  appState.activeChatId = "";
+  appState.currentMessages = [];
+  appState.messageCount = 0;
+  setHeaderUser("");
+  renderLoadedModel(null);
+  resetChatView();
+  if (els.chatHistoryList) els.chatHistoryList.innerHTML = "";
+  if (els.modelDetailsList) els.modelDetailsList.innerHTML = "";
+  if (els.glossaryInput) els.glossaryInput.value = "";
+  hideFeedback(els.pbixFeedback);
+  closeSettingsModal();
+  closePinsModal();
+}
+
+function selectSourceTab(target) {
+  els.tabBtns.forEach((b) => b.classList.toggle("active", b.dataset.tab === target));
+  els.tabUpload?.classList.toggle("hidden", target !== "upload");
+  els.tabPbi?.classList.toggle("hidden", target !== "pbi");
+  els.tabPath?.classList.toggle("hidden", target !== "path");
+  els.onDiskRow?.classList.toggle("hidden", target === "pbi");
+}
+
+async function refreshPbiConfigUi() {
+  try {
+    const cfg = await apiJson("/api/pbi/config");
+    appState.pbiConfigured = Boolean(cfg.configured);
+    const showBanner = Boolean(cfg.has_env_credentials) && !appState.pbiOverride;
+    els.pbiEnvBanner?.classList.toggle("hidden", !showBanner);
+    els.pbiCredsBox?.classList.toggle("hidden", showBanner);
+    if (els.pbiMaskedClient) {
+      els.pbiMaskedClient.textContent = cfg.masked_client_id || "Configured";
+    }
+  } catch {
+    // Ignore if unauthenticated yet.
+  }
 }
 
 function applyCloudModeUi(cloudMode, authRequired) {
@@ -1283,6 +1374,35 @@ function applyCloudModeUi(cloudMode, authRequired) {
   if (ollamaOpt) ollamaOpt.remove();
 }
 
+async function tryAutoConnectFromUrl(status) {
+  if (status.loaded_model) return;
+  const params = new URLSearchParams(window.location.search);
+  const workspaceId = (params.get("workspaceId") || "").trim();
+  const datasetId = (params.get("datasetId") || "").trim();
+  if (!workspaceId || !datasetId || !status.pbi_configured) return;
+
+  showFeedback(els.pbixFeedback, "Connecting to Power BI Service model from link...", true);
+  try {
+    const data = await apiJson("/api/pbi/connect", {
+      method: "POST",
+      body: JSON.stringify({
+        workspace_id: workspaceId,
+        workspace_name: params.get("workspaceName") || "",
+        dataset_id: datasetId,
+        dataset_name: params.get("datasetName") || "Power BI Semantic Model",
+      }),
+    });
+    renderLoadedModel(data.loaded_model);
+    renderChatHistory(data.chats || [], data.active_chat_id);
+    renderMessages(data.active_messages || []);
+    showFeedback(els.pbixFeedback, `Connected to ${data.loaded_model.file_name}.`, true);
+  } catch (err) {
+    showFeedback(els.pbixFeedback, err.message, false);
+    openSettingsModal();
+    selectSourceTab("pbi");
+  }
+}
+
 async function loadInitialApp() {
   const status = await apiJson("/api/status");
   if (status.stale) {
@@ -1290,6 +1410,8 @@ async function loadInitialApp() {
     await waitForRestartAndReload();
     return;
   }
+  appState.usersMode = Boolean(status.users_mode);
+  setHeaderUser(status.username || "");
   applyCloudModeUi(Boolean(status.cloud_mode), Boolean(status.auth_required));
   appState.providers = status.providers || {};
   applyProviderUi(status.provider || "gemini", status.model_name);
@@ -1304,13 +1426,21 @@ async function loadInitialApp() {
   renderChatHistory(status.chats || [], status.active_chat_id);
   renderMessages(status.active_messages || []);
   updatePinsButton();
+  await refreshPbiConfigUi();
+  if (status.pbi_configured && !status.loaded_model) {
+    selectSourceTab("pbi");
+  }
+  await tryAutoConnectFromUrl(status);
 }
 
 async function init() {
   try {
     const auth = await apiJson("/api/auth/status");
+    appState.usersMode = Boolean(auth.users_mode);
+    setHeaderUser(auth.username || "");
     applyCloudModeUi(Boolean(auth.cloud_mode), Boolean(auth.auth_required));
     if (auth.auth_required && !auth.authenticated) {
+      resetWorkspaceToBlank();
       showLoginModal();
       return;
     }
@@ -1322,7 +1452,12 @@ async function init() {
 
 els.loginForm?.addEventListener("submit", async (e) => {
   e.preventDefault();
+  const username = els.loginUsernameInput?.value.trim() || "";
   const pw = els.loginPasswordInput?.value || "";
+  if (appState.usersMode && !username) {
+    showFeedback(els.loginFeedback, "Enter your username.", false);
+    return;
+  }
   if (!pw.trim()) {
     showFeedback(els.loginFeedback, "Enter your password.", false);
     return;
@@ -1333,7 +1468,7 @@ els.loginForm?.addEventListener("submit", async (e) => {
   try {
     await apiJson("/api/auth/login", {
       method: "POST",
-      body: JSON.stringify({ password: pw }),
+      body: JSON.stringify({ username, password: pw }),
     });
     hideLoginModal();
     await loadInitialApp();
@@ -1347,6 +1482,7 @@ els.loginForm?.addEventListener("submit", async (e) => {
 
 els.logoutBtn?.addEventListener("click", async () => {
   await apiJson("/api/auth/logout", { method: "POST" }).catch(() => {});
+  resetWorkspaceToBlank();
   showLoginModal();
 });
 
@@ -1533,13 +1669,118 @@ els.privacyRadios.forEach((r) => r.addEventListener("change", savePreferences));
 els.glossaryInput.addEventListener("blur", savePreferences);
 
 els.tabBtns.forEach((btn) => {
-  btn.addEventListener("click", () => {
-    els.tabBtns.forEach((b) => b.classList.remove("active"));
-    btn.classList.add("active");
-    const target = btn.dataset.tab;
-    els.tabUpload.classList.toggle("hidden", target !== "upload");
-    els.tabPath.classList.toggle("hidden", target !== "path");
+  btn.addEventListener("click", () => selectSourceTab(btn.dataset.tab));
+});
+
+els.pbiOverrideBtn?.addEventListener("click", () => {
+  appState.pbiOverride = true;
+  els.pbiEnvBanner?.classList.add("hidden");
+  els.pbiCredsBox?.classList.remove("hidden");
+});
+
+async function loadDatasetsForWorkspace(workspaceId) {
+  if (!workspaceId || !els.pbiDatasetSelect) return;
+  els.pbiDatasetSelect.innerHTML = "<option value=''>Loading models...</option>";
+  const res = await apiJson(`/api/pbi/workspaces/${encodeURIComponent(workspaceId)}/datasets`);
+  const datasets = res.datasets || [];
+  els.pbiDatasetSelect.innerHTML = "";
+  if (!datasets.length) {
+    els.pbiDatasetSelect.innerHTML = "<option value=''>No semantic models found</option>";
+    return;
+  }
+  datasets.forEach((ds) => {
+    const opt = document.createElement("option");
+    opt.value = ds.id;
+    opt.textContent = ds.name;
+    els.pbiDatasetSelect.appendChild(opt);
   });
+}
+
+els.pbiLoadWorkspacesBtn?.addEventListener("click", async () => {
+  hideFeedback(els.pbixFeedback);
+  els.pbiLoadWorkspacesBtn.disabled = true;
+  els.pbiLoadWorkspacesBtn.textContent = "Connecting...";
+  try {
+    const res = await apiJson("/api/pbi/workspaces", {
+      method: "POST",
+      body: JSON.stringify({
+        tenant_id: els.pbiTenantInput?.value.trim() || "",
+        client_id: els.pbiClientInput?.value.trim() || "",
+        client_secret: els.pbiSecretInput?.value.trim() || "",
+      }),
+    });
+    const workspaces = res.workspaces || [];
+    els.pbiWorkspaceSelect.innerHTML = "";
+    if (!workspaces.length) {
+      els.pbiPickerBox?.classList.add("hidden");
+      showFeedback(
+        els.pbixFeedback,
+        "Connected, but no workspaces found. Add your Azure App (Service Principal) as a Member or Viewer to a Power BI workspace.",
+        false
+      );
+      return;
+    }
+    workspaces.forEach((ws) => {
+      const opt = document.createElement("option");
+      opt.value = ws.id;
+      opt.textContent = ws.name;
+      els.pbiWorkspaceSelect.appendChild(opt);
+    });
+    els.pbiPickerBox?.classList.remove("hidden");
+    await loadDatasetsForWorkspace(workspaces[0].id);
+    showFeedback(els.pbixFeedback, `Found ${workspaces.length} workspace(s). Pick a semantic model and click Connect.`, true);
+  } catch (err) {
+    showFeedback(els.pbixFeedback, err.message, false);
+  } finally {
+    els.pbiLoadWorkspacesBtn.disabled = false;
+    els.pbiLoadWorkspacesBtn.textContent = "Load Workspaces";
+  }
+});
+
+els.pbiWorkspaceSelect?.addEventListener("change", async () => {
+  hideFeedback(els.pbixFeedback);
+  try {
+    await loadDatasetsForWorkspace(els.pbiWorkspaceSelect.value);
+  } catch (err) {
+    showFeedback(els.pbixFeedback, err.message, false);
+  }
+});
+
+els.pbiConnectBtn?.addEventListener("click", async () => {
+  const wsOpt = els.pbiWorkspaceSelect?.selectedOptions?.[0];
+  const dsOpt = els.pbiDatasetSelect?.selectedOptions?.[0];
+  const wsId = wsOpt?.value || "";
+  const dsId = dsOpt?.value || "";
+  if (!wsId || !dsId) {
+    showFeedback(els.pbixFeedback, "Select a workspace and a semantic model first.", false);
+    return;
+  }
+  els.pbiConnectBtn.disabled = true;
+  els.pbiConnectBtn.textContent = "Reading schema...";
+  hideFeedback(els.pbixFeedback);
+  try {
+    const data = await apiJson("/api/pbi/connect", {
+      method: "POST",
+      body: JSON.stringify({
+        workspace_id: wsId,
+        workspace_name: wsOpt.textContent || "",
+        dataset_id: dsId,
+        dataset_name: dsOpt.textContent || "",
+        tenant_id: els.pbiTenantInput?.value.trim() || "",
+        client_id: els.pbiClientInput?.value.trim() || "",
+        client_secret: els.pbiSecretInput?.value.trim() || "",
+      }),
+    });
+    renderLoadedModel(data.loaded_model);
+    renderChatHistory(data.chats || [], data.active_chat_id);
+    renderMessages(data.active_messages || []);
+    showFeedback(els.pbixFeedback, `Connected to ${data.loaded_model.file_name}.`, true);
+  } catch (err) {
+    showFeedback(els.pbixFeedback, err.message, false);
+  } finally {
+    els.pbiConnectBtn.disabled = false;
+    els.pbiConnectBtn.textContent = "Connect Semantic Model";
+  }
 });
 
 els.pbixFileInput.addEventListener("change", () => {
@@ -1694,6 +1935,7 @@ async function submitQuestion(text, editIndex = null) {
       role: "assistant",
       content: res.answer_text || "",
       python_code: res.python_code || "",
+      query_language: res.query_language || "python",
       result: res.result || null,
       default_view: res.default_view || "numbers",
       follow_ups: res.follow_ups || [],
