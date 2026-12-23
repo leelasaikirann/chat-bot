@@ -489,5 +489,155 @@ class TestAuthAndCloudMode(unittest.TestCase):
                 self.assertEqual(prefs.model_name, "openai/gpt-oss-120b")
 
 
+class TestUserIsolationAndPbiService(unittest.TestCase):
+    def test_per_user_login_isolation_and_logout_wipes_session(self) -> None:
+        import os
+        from unittest.mock import patch
+        from pbix_loader import LoadedModel
+
+        with patch.dict(
+            os.environ,
+            {"APP_USERS": "kiran:pass1,anita:pass2", "APP_PASSWORD": "", "CLOUD_MODE": "true"},
+            clear=False,
+        ):
+            client_a = TestClient(app)
+            client_b = TestClient(app)
+
+            self.assertEqual(
+                client_a.post("/api/auth/login", json={"username": "kiran", "password": "wrong"}).status_code,
+                401,
+            )
+            r_a = client_a.post("/api/auth/login", json={"username": "kiran", "password": "pass1"})
+            self.assertEqual(r_a.status_code, 200)
+            self.assertEqual(r_a.json()["username"], "kiran")
+
+            r_b = client_b.post("/api/auth/login", json={"username": "anita", "password": "pass2"})
+            self.assertEqual(r_b.status_code, 200)
+            self.assertEqual(r_b.json()["username"], "anita")
+
+            # User A loads a model in their session; User B must remain completely blank.
+            with patch(
+                "server.load_pbi_service_model",
+                return_value=LoadedModel(
+                    file_name="SecretModelA",
+                    tables={"Sales": pd.DataFrame()},
+                    schema_df=pd.DataFrame([{"TableName": "Sales", "ColumnName": "Amt", "PandasDataType": "int64"}]),
+                    relationships_df=pd.DataFrame(),
+                    measures_df=pd.DataFrame(),
+                    calc_columns_df=pd.DataFrame(),
+                    schema_prompt="Table Sales",
+                    source_type="pbi_service",
+                    workspace_id="ws1",
+                    dataset_id="ds1",
+                    table_names=["Sales"],
+                ),
+            ):
+                conn = client_a.post(
+                    "/api/pbi/connect",
+                    json={
+                        "workspace_id": "ws1",
+                        "dataset_id": "ds1",
+                        "dataset_name": "SecretModelA",
+                        "tenant_id": "t",
+                        "client_id": "c",
+                        "client_secret": "s",
+                    },
+                )
+                self.assertEqual(conn.status_code, 200)
+
+            st_a = client_a.get("/api/status").json()
+            st_b = client_b.get("/api/status").json()
+            self.assertIsNotNone(st_a["loaded_model"])
+            self.assertEqual(st_a["loaded_model"]["file_name"], "SecretModelA")
+            self.assertEqual(st_a["username"], "kiran")
+            self.assertIsNone(st_b["loaded_model"])
+            self.assertEqual(st_b["username"], "anita")
+            self.assertEqual(st_b["chats"][0]["message_count"], 0)
+
+            # Logging out removes User A's session from memory and rejects reuse.
+            self.assertEqual(client_a.post("/api/auth/logout").status_code, 200)
+            self.assertEqual(client_a.get("/api/status").status_code, 401)
+
+    def test_pbi_service_tmsl_parsing_and_dax_execution(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from pbi_service import PbiConfig, _parse_tmsl_model_json, execute_dax_query
+        from gemini_analyst import ask_dax_question
+
+        model_json = {
+            "model": {
+                "tables": [
+                    {
+                        "name": "Sales",
+                        "columns": [
+                            {"name": "Region", "dataType": "string"},
+                            {"name": "Amount", "dataType": "double"},
+                        ],
+                        "measures": [
+                            {"name": "Total Sales", "expression": "SUM(Sales[Amount])"},
+                        ],
+                    },
+                    {
+                        "name": "LocalDateTable_999",
+                        "isHidden": True,
+                        "columns": [{"name": "Date", "dataType": "dateTime"}],
+                    },
+                ],
+                "relationships": [],
+            }
+        }
+        schema_df, rel_df, measures_df, calc_df, table_names = _parse_tmsl_model_json(model_json)
+        self.assertEqual(table_names, ["Sales"])
+        self.assertEqual(len(schema_df), 2)
+        self.assertEqual(measures_df.iloc[0]["Name"], "Total Sales")
+
+        fake_dax_resp = MagicMock(
+            ok=True,
+            json=lambda: {
+                "results": [
+                    {
+                        "tables": [
+                            {
+                                "rows": [
+                                    {"Sales[Region]": "East", "[Total Sales]": 120.0},
+                                    {"Sales[Region]": "West", "[Total Sales]": 280.0},
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            },
+        )
+        cfg = PbiConfig(tenant_id="t", client_id="c", client_secret="s")
+        with (
+            patch("pbi_service.get_access_token", return_value="tok"),
+            patch("pbi_service.requests.post", return_value=fake_dax_resp),
+        ):
+            df = execute_dax_query(cfg, "ws1", "ds1", "EVALUATE SUMMARIZECOLUMNS(Sales[Region])")
+            self.assertIsInstance(df, pd.DataFrame)
+            self.assertEqual(list(df.columns), ["Region", "Total Sales"])
+            self.assertEqual(float(df["Total Sales"].sum()), 400.0)
+
+        fake_llm_json = (
+            '{"needs_code": true, "python_code": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], \\"Total Sales\\", [Total Sales])", '
+            '"explanation": "Queried Total Sales by Region.", '
+            '"chart": {"chart_type": "bar", "x_col": "Region", "y_col": "Total Sales", "series_col": "", "title": "Sales by Region"}, '
+            '"follow_ups": ["Show monthly trend"]}'
+        )
+        with patch("gemini_analyst._call_openai_compat", return_value=fake_llm_json):
+            res = ask_dax_question(
+                api_key="gsk_test",
+                model_name="openai/gpt-oss-120b",
+                question="Show sales by region",
+                schema_prompt="Table 'Sales'",
+                dax_executor=lambda _: pd.DataFrame({"Region": ["East", "West"], "Total Sales": [120.0, 280.0]}),
+                history=[],
+                schema_only_privacy=True,
+                provider="groq",
+            )
+        self.assertEqual(res.answer_text, "Queried Total Sales by Region.")
+        self.assertIn("EVALUATE", res.python_code)
+        self.assertEqual(res.chart.chart_type, "bar")
+
+
 if __name__ == "__main__":
     unittest.main()
