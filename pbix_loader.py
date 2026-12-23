@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import pandas as pd
 from pbixray import PBIXRay
@@ -21,6 +21,12 @@ class LoadedModel:
     measures_df: pd.DataFrame
     calc_columns_df: pd.DataFrame
     schema_prompt: str
+    source_type: str = "pbix"
+    workspace_id: str = ""
+    workspace_name: str = ""
+    dataset_id: str = ""
+    pbi_config: Any = field(default=None, repr=False)
+    table_names: List[str] = field(default_factory=list)
 
 
 AUTO_DATE_PREFIXES = ("LocalDateTable_", "DateTableTemplate_")
@@ -160,4 +166,40 @@ def load_pbix(
         measures_df=measures_df,
         calc_columns_df=calc_columns_df,
         schema_prompt=schema_prompt,
+        source_type="pbix",
+        table_names=list(tables.keys()),
+    )
+
+
+def load_pbi_service_model(
+    config: Any,
+    workspace_id: str,
+    workspace_name: str,
+    dataset_id: str,
+    dataset_name: str,
+) -> LoadedModel:
+    """Connect to a live Power BI Service / Fabric semantic model without uploading a .pbix file."""
+    from pbi_service import fetch_semantic_model_schema
+
+    schema_df, rel_df, measures_df, calc_cols_df, table_names, prompt = fetch_semantic_model_schema(
+        config=config,
+        workspace_id=workspace_id,
+        dataset_id=dataset_id,
+    )
+    # Placeholder empty DataFrames per table so UI summary counts work uniformly.
+    tables = {name: pd.DataFrame() for name in table_names}
+    return LoadedModel(
+        file_name=dataset_name or dataset_id,
+        tables=tables,
+        schema_df=schema_df,
+        relationships_df=rel_df,
+        measures_df=measures_df,
+        calc_columns_df=calc_cols_df,
+        schema_prompt=prompt,
+        source_type="pbi_service",
+        workspace_id=workspace_id,
+        workspace_name=workspace_name,
+        dataset_id=dataset_id,
+        pbi_config=config,
+        table_names=table_names,
     )

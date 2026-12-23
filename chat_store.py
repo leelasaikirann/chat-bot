@@ -27,14 +27,14 @@ def _make_title(first_question: str) -> str:
 class ChatStore:
     """Manages saved chat threads in a local JSON file."""
 
-    def __init__(self, file_path: Path = CHAT_SESSIONS_FILE) -> None:
+    def __init__(self, file_path: Optional[Path] = CHAT_SESSIONS_FILE) -> None:
         self.file_path = file_path
         self.sessions: List[Dict[str, Any]] = []
         self.active_chat_id: str = ""
         self._load()
 
     def _load(self) -> None:
-        if self.file_path.exists():
+        if self.file_path is not None and self.file_path.exists():
             try:
                 data = json.loads(self.file_path.read_text(encoding="utf-8"))
                 self.sessions = list(data.get("sessions", []))
@@ -50,6 +50,8 @@ class ChatStore:
 
     def _save(self) -> None:
         self.sessions = self.sessions[:MAX_SESSIONS]
+        if self.file_path is None:
+            return
         payload = {
             "active_chat_id": self.active_chat_id,
             "sessions": self.sessions,

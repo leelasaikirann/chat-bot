@@ -12,14 +12,17 @@ A FastAPI + HTML/CSS/JS web app that reads closed Power BI (`.pbix`) files direc
 - **`Numbers` | `Graph` Toggle:** Multi-row results show a toggle between the data table (CSV download) and an interactive Chart.js graph (switch Bar, Line, Area, Pie, Scatter, and download PNG).
 - **Chat History, Edit & Regenerate:** Persistent local chat sessions (`.chat_sessions.json`), inline question editing, `Regenerate`, and clickable follow-up question chips.
 - **Pins & Report Export:** Pin answers/charts to **Pins** and export chats or pinned items as standalone HTML reports.
-- **Optional Password Lock:** Set `APP_PASSWORD` in `.env` or Render environment variables to require login when sharing publicly.
+- **Power BI Service / Fabric Support:** Connect directly to published Power BI Semantic Models (without uploading `.pbix` files) using Microsoft Entra ID Service Principal credentials (`PBI_TENANT_ID`, `PBI_CLIENT_ID`, `PBI_CLIENT_SECRET`) and live DAX queries via `executeQueries`.
+- **Per-User Sessions & Logins:** Supports `APP_USERS` (`alice:pass1,bob:pass2`) or `APP_PASSWORD`. Each signed-in user starts with a blank isolated workspace and wipes their session data on **Logout**.
+- **Optional Password Lock:** Set `APP_USERS` or `APP_PASSWORD` in `.env` or Render environment variables to require login when sharing publicly.
 
 ## Project Structure (Which File Has What)
 
 | File | Purpose |
 | :--- | :--- |
 | `server.py` | FastAPI backend, REST API endpoints (`/api/chat`, `/api/pbix/...`, `/api/chats/...`, `/api/auth/...`), safe JSON serialization, chart config resolution, and `APP_PASSWORD` / cloud-mode guards. |
-| `pbix_loader.py` | Opens `.pbix` files with `pbixray`, filters hidden auto-date tables, loads Pandas DataFrames, and builds the metadata-only schema prompt. |
+| `pbi_service.py` | Microsoft Entra ID token client, Power BI / Fabric workspace & semantic model discovery, schema extraction (Fabric TMSL + Admin Scanner fallback), and live DAX query execution via `executeQueries`. |
+| `pbix_loader.py` | Opens `.pbix` files with `pbixray` (or builds a model wrapper from Power BI Service), filters hidden auto-date tables, and builds schema prompts. |
 | `gemini_analyst.py` | Multi-provider LLM planner (`QueryPlan`, `ChartSpec`, `follow_ups`), AST safety validator (`validate_safe_code`), sandboxed local Pandas execution, and single-retry error repair. |
 | `settings_store.py` | Reads and saves provider API keys in `.env` (masked in API responses) and UI preferences in `.app_settings.json`. |
 | `chat_store.py` | Saves and manages local chat threads and message-edit truncation in `.chat_sessions.json`. |
@@ -64,7 +67,8 @@ Clone https://github.com/leelasaikirann/chat-bot.git into a local folder, create
    - `PYTHON_VERSION` = `3.12.8`
    - `CLOUD_MODE` = `true`
    - `GROQ_API_KEY` = your `gsk_...` key (and/or `GEMINI_API_KEY`, `OPENROUTER_API_KEY`)
-   - `APP_PASSWORD` = a password for your team (recommended for public links)
+   - `APP_USERS` = per-user logins in `kiran:pass1,anita:pass2` format (or `APP_PASSWORD` for a single shared password)
+   - `PBI_TENANT_ID`, `PBI_CLIENT_ID`, `PBI_CLIENT_SECRET` = optional Azure App Registration (Service Principal) credentials to query published Power BI / Fabric Semantic Models directly without uploading `.pbix` files
 4. Open the generated `https://...onrender.com` URL, sign in, and upload a `.pbix` file (under 20 MB, with **Low memory mode** checked) via **Settings > Browse / Drop**.
 
 ## Run Tests

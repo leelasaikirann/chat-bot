@@ -107,14 +107,19 @@ def _default_provider_from_env() -> str:
     return "gemini"
 
 
+def load_default_preferences() -> AppPreferences:
+    """Return clean default preferences from environment variables (without reading shared JSON)."""
+    provider = _default_provider_from_env()
+    return AppPreferences(
+        provider=provider,
+        model_name=DEFAULT_MODEL_BY_PROVIDER[provider],
+    )
+
+
 def load_preferences(settings_path: Path = SETTINGS_FILE) -> AppPreferences:
     """Load saved UI preferences from JSON, falling back to defaults."""
     if not settings_path.exists():
-        provider = _default_provider_from_env()
-        return AppPreferences(
-            provider=provider,
-            model_name=DEFAULT_MODEL_BY_PROVIDER[provider],
-        )
+        return load_default_preferences()
     try:
         data = json.loads(settings_path.read_text(encoding="utf-8"))
         provider = str(data.get("provider", "gemini"))

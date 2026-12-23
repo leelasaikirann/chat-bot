@@ -301,27 +301,53 @@ def _extract_http_error(resp: requests.Response) -> str:
     return f"HTTP {resp.status_code}: {resp.text[:300]}"
 
 
-def _build_planner_system_prompt(schema_prompt: str, glossary: str, include_json_schema: bool) -> str:
+def _build_planner_system_prompt(
+    schema_prompt: str,
+    glossary: str,
+    include_json_schema: bool,
+    planner_mode: str = "pandas",
+) -> str:
     glossary_block = f"\n### BUSINESS NOTES / GLOSSARY\n{glossary.strip()}\n" if glossary.strip() else ""
+    code_field_desc = (
+        "string of executable DAX query starting with EVALUATE (empty string if needs_code is false)"
+        if planner_mode == "dax"
+        else "string of Python/Pandas code (empty string if needs_code is false)"
+    )
     json_block = ""
     if include_json_schema:
-        json_block = """
+        json_block = f"""
 ### OUTPUT FORMAT
 Respond ONLY with a valid JSON object matching these keys:
-{
+{{
   "needs_code": true or false,
-  "python_code": "string of Python/Pandas code (empty string if needs_code is false)",
+  "python_code": "{code_field_desc}",
   "explanation": "short explanation of the approach, or the direct answer if needs_code is false",
-  "chart": {
+  "chart": {{
     "chart_type": "none | bar | line | area | pie | scatter",
     "x_col": "exact column name in result for X axis/labels",
     "y_col": "exact numeric column name in result for Y axis/values",
     "series_col": "optional grouping column name or empty string",
     "title": "short chart title"
-  },
+  }},
   "follow_ups": ["2 or 3 short follow-up questions based on the schema"]
-}
+}}
 """
+    if planner_mode == "dax":
+        return f"""You are a Power BI analyst assistant answering questions by writing valid DAX queries to run against a live Power BI Semantic Model via the Power BI executeQueries REST API.
+
+{schema_prompt}
+{glossary_block}
+### RULES FOR WRITING DAX QUERIES (put the query inside `python_code`)
+1. Every executable query MUST return a table and start with `EVALUATE` (optionally preceded by `DEFINE` variables/measures if needed).
+2. Always qualify columns as `'TableName'[ColumnName]` and reference existing measures as `[MeasureName]`.
+3. For a single scalar KPI or measure answer, wrap it in `EVALUATE ROW("Result", [MeasureName])` or `EVALUATE ROW("Total", SUM('Table'[Column]))`.
+4. For grouped breakdowns, prefer `SUMMARIZECOLUMNS('Table'[GroupCol], "MetricName", [Measure])` and add `ORDER BY` or `TOPN(...)` when asked for top/bottom or trends.
+5. NEVER use `INFO.*`, `INFO.VIEW.*`, `$SYSTEM`, or DMV functions because the executeQueries REST API blocks them.
+6. If the question is purely about model metadata (for example, listing tables, columns, or DAX measure formulas), set `needs_code=false`, leave `python_code=""`, and answer directly from the schema above in `explanation`.
+7. Whenever the DAX query will return 2 or more rows with at least one numeric column, populate `chart` with the best matching `chart_type`, `x_col`, `y_col`, and `title` using the clean output column names (for example `"Region"`, `"Total Revenue"` without table prefixes).
+8. Always suggest 2 or 3 short, specific follow-up questions in `follow_ups` using only real tables/columns/measures from the schema above (never include raw data values).
+{json_block}"""
+
     return f"""You are a data analyst assistant answering questions about a Power BI model loaded into Python as a dictionary of Pandas DataFrames named `tables`.
 
 {schema_prompt}
@@ -403,10 +429,16 @@ def _generate_plan(
     schema_prompt: str,
     glossary: str,
     user_prompt: str,
+    planner_mode: str = "pandas",
 ) -> QueryPlan:
     if provider == "gemini":
         client = genai.Client(api_key=api_key)
-        system_prompt = _build_planner_system_prompt(schema_prompt, glossary, include_json_schema=False)
+        system_prompt = _build_planner_system_prompt(
+            schema_prompt,
+            glossary,
+            include_json_schema=False,
+            planner_mode=planner_mode,
+        )
         resp = client.models.generate_content(
             model=model_name,
             contents=user_prompt,
@@ -419,7 +451,12 @@ def _generate_plan(
         )
         return QueryPlan.model_validate_json(resp.text)
 
-    system_prompt = _build_planner_system_prompt(schema_prompt, glossary, include_json_schema=True)
+    system_prompt = _build_planner_system_prompt(
+        schema_prompt,
+        glossary,
+        include_json_schema=True,
+        planner_mode=planner_mode,
+    )
     raw = _call_openai_compat(
         provider=provider,
         api_key=api_key,
@@ -466,18 +503,21 @@ def _generate_summary(
     return raw.strip()
 
 
-def ask_question(
+def _run_planned_query(
+    *,
     api_key: str,
     model_name: str,
     question: str,
     schema_prompt: str,
-    tables: Dict[str, pd.DataFrame],
+    executor: Any,
     history: List[Dict[str, str]],
-    glossary: str = "",
-    schema_only_privacy: bool = True,
-    provider: str = "gemini",
+    glossary: str,
+    schema_only_privacy: bool,
+    provider: str,
+    planner_mode: str,
+    retry_hint: str,
+    error_prefix: str,
 ) -> AnalysisResult:
-    """Plan, execute locally, and optionally summarize a question against the PBIX model."""
     history_context = _build_history_context(history)
     user_prompt = f"{history_context}Current question: {question}"
 
@@ -488,6 +528,7 @@ def ask_question(
         schema_prompt=schema_prompt,
         glossary=glossary,
         user_prompt=user_prompt,
+        planner_mode=planner_mode,
     )
     clean_follow_ups = [str(q).strip() for q in (plan.follow_ups or []) if str(q).strip()][:3]
 
@@ -504,22 +545,22 @@ def ask_question(
 
     for attempt in range(2):
         try:
-            result_data = execute_pandas_code(code, tables)
+            result_data = executor(code)
             break
         except Exception as exc:
             last_error = f"{type(exc).__name__}: {exc}"
             if attempt == 1:
                 return AnalysisResult(
-                    answer_text=f"Could not execute the generated query: {last_error}",
+                    answer_text=f"{error_prefix}: {last_error}",
                     python_code=code,
                     result_data=None,
                     error=last_error,
                 )
             retry_prompt = (
                 f"{user_prompt}\n\n"
-                f"Your previous Python code failed with this error:\n{last_error}\n\n"
+                f"Your previous query/code failed with this error:\n{last_error}\n\n"
                 f"Previous code:\n{code}\n\n"
-                "Fix the code using only the available `tables`, `pd`, `np`, `math`, and `datetime`."
+                f"{retry_hint}"
             )
             plan = _generate_plan(
                 provider=provider,
@@ -528,6 +569,7 @@ def ask_question(
                 schema_prompt=schema_prompt,
                 glossary=glossary,
                 user_prompt=retry_prompt,
+                planner_mode=planner_mode,
             )
             code = plan.python_code.strip()
 
@@ -555,4 +597,60 @@ def ask_question(
         result_data=result_data,
         chart=plan.chart,
         follow_ups=clean_follow_ups,
+    )
+
+
+def ask_question(
+    api_key: str,
+    model_name: str,
+    question: str,
+    schema_prompt: str,
+    tables: Dict[str, pd.DataFrame],
+    history: List[Dict[str, str]],
+    glossary: str = "",
+    schema_only_privacy: bool = True,
+    provider: str = "gemini",
+) -> AnalysisResult:
+    """Plan, execute locally, and optionally summarize a question against the PBIX model."""
+    return _run_planned_query(
+        api_key=api_key,
+        model_name=model_name,
+        question=question,
+        schema_prompt=schema_prompt,
+        executor=lambda code: execute_pandas_code(code, tables),
+        history=history,
+        glossary=glossary,
+        schema_only_privacy=schema_only_privacy,
+        provider=provider,
+        planner_mode="pandas",
+        retry_hint="Fix the code using only the available `tables`, `pd`, `np`, `math`, and `datetime`.",
+        error_prefix="Could not execute the generated query",
+    )
+
+
+def ask_dax_question(
+    api_key: str,
+    model_name: str,
+    question: str,
+    schema_prompt: str,
+    dax_executor: Any,
+    history: List[Dict[str, str]],
+    glossary: str = "",
+    schema_only_privacy: bool = True,
+    provider: str = "gemini",
+) -> AnalysisResult:
+    """Plan, execute via Power BI REST executeQueries, and optionally summarize a DAX question."""
+    return _run_planned_query(
+        api_key=api_key,
+        model_name=model_name,
+        question=question,
+        schema_prompt=schema_prompt,
+        executor=dax_executor,
+        history=history,
+        glossary=glossary,
+        schema_only_privacy=schema_only_privacy,
+        provider=provider,
+        planner_mode="dax",
+        retry_hint="Fix the DAX query using only the tables, columns, and measures from the schema.",
+        error_prefix="Could not execute the generated DAX query",
     )

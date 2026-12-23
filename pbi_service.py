@@ -1,0 +1,580 @@
+"""Power BI Service & Microsoft Fabric REST client for live semantic model schema and DAX queries."""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass
+import json
+import os
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import pandas as pd
+import requests
+
+from pbix_loader import AUTO_DATE_PREFIXES, is_auto_date_table
+
+POWERBI_API_BASE = "https://api.powerbi.com/v1.0/myorg"
+FABRIC_API_BASE = "https://api.fabric.microsoft.com/v1"
+POWERBI_SCOPE = "https://analysis.windows.net/powerbi/api/.default"
+FABRIC_SCOPE = "https://api.fabric.microsoft.com/.default"
+
+_TOKEN_CACHE: Dict[Tuple[str, str, str, str], Tuple[str, float]] = {}
+_TOKEN_LOCK = threading.Lock()
+
+
+@dataclass
+class PbiConfig:
+    """Service Principal credentials for Microsoft Entra ID / Power BI / Fabric."""
+
+    tenant_id: str = ""
+    client_id: str = ""
+    client_secret: str = ""
+
+    def is_configured(self) -> bool:
+        return bool(self.tenant_id.strip() and self.client_id.strip() and self.client_secret.strip())
+
+
+def load_pbi_config_from_env() -> PbiConfig:
+    """Load default Power BI Service Principal credentials from environment variables."""
+    return PbiConfig(
+        tenant_id=os.getenv("PBI_TENANT_ID", "").strip(),
+        client_id=os.getenv("PBI_CLIENT_ID", "").strip(),
+        client_secret=os.getenv("PBI_CLIENT_SECRET", "").strip(),
+    )
+
+
+def _extract_error(resp: requests.Response) -> str:
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            if "error_description" in data:
+                return f"HTTP {resp.status_code}: {data['error_description']}"
+            err = data.get("error")
+            if isinstance(err, dict):
+                code = err.get("code", "")
+                msg = err.get("message", "") or err.get("pbi.error", {}).get("details", [{}])[0].get("detail", {}).get("value", "")
+                details = err.get("pbi.error", {}).get("details", [])
+                detail_msgs = []
+                for item in details:
+                    val = item.get("detail", {}).get("value")
+                    if val:
+                        detail_msgs.append(str(val))
+                extra = f" ({'; '.join(detail_msgs)})" if detail_msgs else ""
+                return f"HTTP {resp.status_code} [{code}]: {msg}{extra}".strip()
+            if err:
+                return f"HTTP {resp.status_code}: {err}"
+            if "message" in data:
+                return f"HTTP {resp.status_code}: {data['message']}"
+    except Exception:
+        pass
+    return f"HTTP {resp.status_code}: {resp.text[:350]}"
+
+
+def get_access_token(config: PbiConfig, scope: str = POWERBI_SCOPE) -> str:
+    """Acquire (or reuse cached) OAuth2 client_credentials token from Microsoft Entra ID."""
+    tenant = config.tenant_id.strip()
+    client_id = config.client_id.strip()
+    secret = config.client_secret.strip()
+    if not (tenant and client_id and secret):
+        raise ValueError("Power BI Tenant ID, Client ID, and Client Secret are required.")
+
+    cache_key = (tenant, client_id, secret, scope)
+    now = time.time()
+    with _TOKEN_LOCK:
+        cached = _TOKEN_CACHE.get(cache_key)
+        if cached and cached[1] > now + 60:
+            return cached[0]
+
+    token_url = f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
+    resp = requests.post(
+        token_url,
+        data={
+            "grant_type": "client_credentials",
+            "client_id": client_id,
+            "client_secret": secret,
+            "scope": scope,
+        },
+        timeout=25,
+    )
+    if not resp.ok:
+        raise RuntimeError(f"Microsoft sign-in failed: {_extract_error(resp)}")
+
+    payload = resp.json()
+    token = str(payload.get("access_token", "")).strip()
+    if not token:
+        raise RuntimeError("Microsoft Entra ID returned an empty access token.")
+    expires_in = int(payload.get("expires_in", 3600))
+
+    with _TOKEN_LOCK:
+        _TOKEN_CACHE[cache_key] = (token, now + expires_in)
+    return token
+
+
+def _headers(token: str) -> Dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+
+
+def list_workspaces(config: PbiConfig) -> List[Dict[str, str]]:
+    """List Power BI / Fabric workspaces accessible to the Service Principal."""
+    token = get_access_token(config, POWERBI_SCOPE)
+    resp = requests.get(f"{POWERBI_API_BASE}/groups?$top=200", headers=_headers(token), timeout=25)
+    if not resp.ok:
+        raise RuntimeError(f"Could not list workspaces: {_extract_error(resp)}")
+    items = resp.json().get("value", [])
+    workspaces = [
+        {"id": str(w.get("id", "")), "name": str(w.get("name", "Workspace"))}
+        for w in items
+        if w.get("id")
+    ]
+    workspaces.sort(key=lambda w: w["name"].lower())
+    return workspaces
+
+
+def list_datasets(config: PbiConfig, workspace_id: str) -> List[Dict[str, Any]]:
+    """List semantic models (datasets) inside the selected workspace."""
+    token = get_access_token(config, POWERBI_SCOPE)
+    resp = requests.get(
+        f"{POWERBI_API_BASE}/groups/{workspace_id}/datasets",
+        headers=_headers(token),
+        timeout=25,
+    )
+    if not resp.ok:
+        raise RuntimeError(f"Could not list semantic models: {_extract_error(resp)}")
+    items = resp.json().get("value", [])
+    models = []
+    for ds in items:
+        ds_id = str(ds.get("id", "")).strip()
+        if not ds_id:
+            continue
+        models.append(
+            {
+                "id": ds_id,
+                "name": str(ds.get("name", "Semantic Model")),
+                "configured_by": str(ds.get("configuredBy", "")),
+                "storage_mode": str(ds.get("targetStorageMode", "")),
+            }
+        )
+    models.sort(key=lambda m: m["name"].lower())
+    return models
+
+
+def _poll_fabric_lro(resp: requests.Response, token: str, max_wait_s: float = 45.0) -> Dict[str, Any]:
+    if resp.status_code == 200:
+        return resp.json()
+    if resp.status_code != 202:
+        raise RuntimeError(_extract_error(resp))
+
+    location = resp.headers.get("Location", "").strip()
+    op_id = resp.headers.get("x-ms-operation-id", "").strip()
+    retry_after = float(resp.headers.get("Retry-After", "1") or "1")
+    poll_url = location or (f"{FABRIC_API_BASE}/operations/{op_id}" if op_id else "")
+    if not poll_url:
+        raise RuntimeError("Fabric operation did not return a polling Location header.")
+
+    deadline = time.time() + max_wait_s
+    while time.time() < deadline:
+        time.sleep(min(max(retry_after, 0.5), 3.0))
+        poll_resp = requests.get(poll_url, headers=_headers(token), timeout=25)
+        if not poll_resp.ok:
+            raise RuntimeError(_extract_error(poll_resp))
+        data = poll_resp.json()
+        if "definition" in data:
+            return data
+        status = str(data.get("status", "")).lower()
+        if status == "succeeded":
+            result_url = poll_resp.headers.get("Location") or (
+                f"{FABRIC_API_BASE}/operations/{op_id}/result" if op_id else ""
+            )
+            if not result_url:
+                return data
+            res_resp = requests.get(result_url, headers=_headers(token), timeout=25)
+            if not res_resp.ok:
+                raise RuntimeError(_extract_error(res_resp))
+            return res_resp.json()
+        if status in {"failed", "cancelled", "canceled"}:
+            err_msg = data.get("error", {}).get("message", status)
+            raise RuntimeError(f"Fabric schema fetch {status}: {err_msg}")
+
+    raise RuntimeError("Timed out waiting for Fabric semantic model definition.")
+
+
+def _parse_tmsl_model_json(model_json: Dict[str, Any]) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, List[str]]:
+    """Extract schema, relationships, measures, calculated columns, and table names from model.bim JSON."""
+    model_obj = model_json.get("model", model_json)
+    raw_tables = model_obj.get("tables", [])
+
+    table_names: List[str] = []
+    schema_rows: List[Dict[str, Any]] = []
+    measure_rows: List[Dict[str, Any]] = []
+    calc_col_rows: List[Dict[str, Any]] = []
+
+    for tbl in raw_tables:
+        t_name = str(tbl.get("name", "")).strip()
+        if not t_name or is_auto_date_table(t_name):
+            continue
+        if tbl.get("isHidden") and t_name.startswith(AUTO_DATE_PREFIXES):
+            continue
+        table_names.append(t_name)
+
+        for col in tbl.get("columns", []):
+            c_name = str(col.get("name", "")).strip()
+            if not c_name or c_name.startswith("RowNumber-"):
+                continue
+            dtype = str(col.get("dataType", "string"))
+            schema_rows.append(
+                {
+                    "TableName": t_name,
+                    "ColumnName": c_name,
+                    "PandasDataType": dtype,
+                    "IsHidden": bool(col.get("isHidden", False)),
+                }
+            )
+            if col.get("type") == "calculated" and col.get("expression"):
+                expr = col.get("expression")
+                if isinstance(expr, list):
+                    expr = "\n".join(str(x) for x in expr)
+                calc_col_rows.append(
+                    {
+                        "TableName": t_name,
+                        "ColumnName": c_name,
+                        "Expression": str(expr).strip(),
+                    }
+                )
+
+        for m in tbl.get("measures", []):
+            m_name = str(m.get("name", "")).strip()
+            if not m_name:
+                continue
+            expr = m.get("expression", "")
+            if isinstance(expr, list):
+                expr = "\n".join(str(x) for x in expr)
+            measure_rows.append(
+                {
+                    "TableName": t_name,
+                    "Name": m_name,
+                    "Expression": str(expr).strip(),
+                }
+            )
+
+    rel_rows: List[Dict[str, Any]] = []
+    visible = set(table_names)
+    for rel in model_obj.get("relationships", []):
+        ft = str(rel.get("fromTable", "")).strip()
+        fc = str(rel.get("fromColumn", "")).strip()
+        tt = str(rel.get("toTable", "")).strip()
+        tc = str(rel.get("toColumn", "")).strip()
+        if ft in visible and tt in visible:
+            rel_rows.append(
+                {
+                    "FromTableName": ft,
+                    "FromColumnName": fc,
+                    "ToTableName": tt,
+                    "ToColumnName": tc,
+                    "Cardinality": str(rel.get("fromCardinality", "many")) + "To" + str(rel.get("toCardinality", "one")),
+                    "IsActive": bool(rel.get("isActive", True)),
+                }
+            )
+
+    return (
+        pd.DataFrame(schema_rows),
+        pd.DataFrame(rel_rows),
+        pd.DataFrame(measure_rows),
+        pd.DataFrame(calc_col_rows),
+        table_names,
+    )
+
+
+def _fetch_schema_via_fabric_tmsl(
+    config: PbiConfig,
+    workspace_id: str,
+    dataset_id: str,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, List[str]]:
+    token = get_access_token(config, FABRIC_SCOPE)
+    url = f"{FABRIC_API_BASE}/workspaces/{workspace_id}/semanticModels/{dataset_id}/getDefinition?format=TMSL"
+    resp = requests.post(url, headers=_headers(token), json={}, timeout=30)
+    data = _poll_fabric_lro(resp, token)
+    parts = data.get("definition", {}).get("parts", [])
+    model_part = next((p for p in parts if str(p.get("path", "")).lower().endswith("model.bim")), None)
+    if not model_part or not model_part.get("payload"):
+        raise RuntimeError("Fabric getDefinition response did not include model.bim.")
+
+    decoded = base64.b64decode(model_part["payload"]).decode("utf-8")
+    model_json = json.loads(decoded)
+    return _parse_tmsl_model_json(model_json)
+
+
+def _fetch_schema_via_admin_scanner(
+    config: PbiConfig,
+    workspace_id: str,
+    dataset_id: str,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, List[str]]:
+    token = get_access_token(config, POWERBI_SCOPE)
+    start_url = (
+        f"{POWERBI_API_BASE}/admin/workspaces/getInfo"
+        "?datasetSchema=true&datasetExpressions=true"
+    )
+    resp = requests.post(
+        start_url,
+        headers=_headers(token),
+        json={"workspaces": [workspace_id]},
+        timeout=25,
+    )
+    if not resp.ok:
+        raise RuntimeError(_extract_error(resp))
+
+    scan_id = str(resp.json().get("id", "")).strip()
+    if not scan_id:
+        raise RuntimeError("Power BI Scanner API did not return a scan id.")
+
+    deadline = time.time() + 45.0
+    while time.time() < deadline:
+        time.sleep(1.0)
+        st_resp = requests.get(
+            f"{POWERBI_API_BASE}/admin/workspaces/scanStatus/{scan_id}",
+            headers=_headers(token),
+            timeout=25,
+        )
+        if not st_resp.ok:
+            raise RuntimeError(_extract_error(st_resp))
+        status = str(st_resp.json().get("status", "")).lower()
+        if status == "succeeded":
+            break
+        if status in {"failed", "cancelled", "canceled"}:
+            raise RuntimeError(f"Workspace metadata scan {status}.")
+    else:
+        raise RuntimeError("Timed out waiting for workspace metadata scan.")
+
+    res_resp = requests.get(
+        f"{POWERBI_API_BASE}/admin/workspaces/scanResult/{scan_id}",
+        headers=_headers(token),
+        timeout=30,
+    )
+    if not res_resp.ok:
+        raise RuntimeError(_extract_error(res_resp))
+
+    workspaces = res_resp.json().get("workspaces", [])
+    target_ds: Optional[Dict[str, Any]] = None
+    for ws in workspaces:
+        for ds in ws.get("datasets", []):
+            if str(ds.get("id", "")).lower() == dataset_id.lower():
+                target_ds = ds
+                break
+        if target_ds is not None:
+            break
+
+    if target_ds is None:
+        raise RuntimeError("Semantic model schema was not returned by the Scanner API.")
+
+    table_names: List[str] = []
+    schema_rows: List[Dict[str, Any]] = []
+    measure_rows: List[Dict[str, Any]] = []
+    calc_col_rows: List[Dict[str, Any]] = []
+
+    for tbl in target_ds.get("tables", []):
+        t_name = str(tbl.get("name", "")).strip()
+        if not t_name or is_auto_date_table(t_name):
+            continue
+        table_names.append(t_name)
+
+        for col in tbl.get("columns", []):
+            c_name = str(col.get("name", "")).strip()
+            if not c_name or c_name.startswith("RowNumber-"):
+                continue
+            schema_rows.append(
+                {
+                    "TableName": t_name,
+                    "ColumnName": c_name,
+                    "PandasDataType": str(col.get("dataType", "string")),
+                    "IsHidden": bool(col.get("isHidden", False)),
+                }
+            )
+            if col.get("columnType") == "Calculated" and col.get("expression"):
+                calc_col_rows.append(
+                    {
+                        "TableName": t_name,
+                        "ColumnName": c_name,
+                        "Expression": str(col.get("expression", "")).strip(),
+                    }
+                )
+
+        for m in tbl.get("measures", []):
+            m_name = str(m.get("name", "")).strip()
+            if not m_name:
+                continue
+            measure_rows.append(
+                {
+                    "TableName": t_name,
+                    "Name": m_name,
+                    "Expression": str(m.get("expression", "")).strip(),
+                }
+            )
+
+    rel_rows: List[Dict[str, Any]] = []
+    visible = set(table_names)
+    for rel in target_ds.get("relationships", []):
+        ft = str(rel.get("fromTable", "")).strip()
+        fc = str(rel.get("fromColumn", "")).strip()
+        tt = str(rel.get("toTable", "")).strip()
+        tc = str(rel.get("toColumn", "")).strip()
+        if ft in visible and tt in visible:
+            rel_rows.append(
+                {
+                    "FromTableName": ft,
+                    "FromColumnName": fc,
+                    "ToTableName": tt,
+                    "ToColumnName": tc,
+                    "Cardinality": str(rel.get("crossFilteringBehavior", "")),
+                    "IsActive": bool(rel.get("isActive", True)),
+                }
+            )
+
+    return (
+        pd.DataFrame(schema_rows),
+        pd.DataFrame(rel_rows),
+        pd.DataFrame(measure_rows),
+        pd.DataFrame(calc_col_rows),
+        table_names,
+    )
+
+
+def build_dax_schema_prompt(
+    table_names: List[str],
+    schema_df: pd.DataFrame,
+    relationships_df: pd.DataFrame,
+    measures_df: pd.DataFrame,
+    calc_columns_df: pd.DataFrame,
+) -> str:
+    """Build a metadata-only schema prompt formatted for writing DAX queries."""
+    lines: List[str] = ["### TABLES AND COLUMNS (Power BI Semantic Model)"]
+    for table_name in table_names:
+        lines.append(f"\nTable '{table_name}':")
+        if not schema_df.empty and "TableName" in schema_df.columns:
+            t_cols = schema_df[schema_df["TableName"] == table_name]
+            for _, row in t_cols.iterrows():
+                col_name = row.get("ColumnName", "")
+                dtype = row.get("PandasDataType", "string")
+                hidden = " [hidden]" if row.get("IsHidden") else ""
+                lines.append(f"  - '{table_name}'[{col_name}] ({dtype}){hidden}")
+
+    if not relationships_df.empty:
+        lines.append("\n### RELATIONSHIPS")
+        for _, row in relationships_df.iterrows():
+            ft = row.get("FromTableName", "?")
+            fc = row.get("FromColumnName", "?")
+            tt = row.get("ToTableName", "?")
+            tc = row.get("ToColumnName", "?")
+            active = "" if row.get("IsActive", True) else " [inactive]"
+            lines.append(f"  - '{ft}'[{fc}] -> '{tt}'[{tc}]{active}")
+
+    if not measures_df.empty:
+        lines.append("\n### DAX MEASURES (can be referenced directly as [MeasureName] in DAX queries)")
+        for _, row in measures_df.iterrows():
+            t_name = row.get("TableName", "")
+            m_name = row.get("Name", "")
+            expr = str(row.get("Expression", "")).strip().replace("\n", " ")
+            lines.append(f"  - [{m_name}] (on '{t_name}'): {expr}")
+
+    if not calc_columns_df.empty:
+        lines.append("\n### CALCULATED COLUMNS")
+        for _, row in calc_columns_df.iterrows():
+            t_name = row.get("TableName", "")
+            c_name = row.get("ColumnName", "")
+            expr = str(row.get("Expression", "")).strip().replace("\n", " ")
+            lines.append(f"  - '{t_name}'[{c_name}]: {expr}")
+
+    return "\n".join(lines)
+
+
+def fetch_semantic_model_schema(
+    config: PbiConfig,
+    workspace_id: str,
+    dataset_id: str,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, List[str], str]:
+    """Fetch semantic model schema via Fabric TMSL API, falling back to Admin Scanner API."""
+    errors: List[str] = []
+
+    try:
+        schema_df, rel_df, measures_df, calc_cols_df, table_names = _fetch_schema_via_fabric_tmsl(
+            config, workspace_id, dataset_id
+        )
+        prompt = build_dax_schema_prompt(table_names, schema_df, rel_df, measures_df, calc_cols_df)
+        return schema_df, rel_df, measures_df, calc_cols_df, table_names, prompt
+    except Exception as exc:
+        errors.append(f"Fabric getDefinition: {exc}")
+
+    try:
+        schema_df, rel_df, measures_df, calc_cols_df, table_names = _fetch_schema_via_admin_scanner(
+            config, workspace_id, dataset_id
+        )
+        prompt = build_dax_schema_prompt(table_names, schema_df, rel_df, measures_df, calc_cols_df)
+        return schema_df, rel_df, measures_df, calc_cols_df, table_names, prompt
+    except Exception as exc:
+        errors.append(f"Scanner API: {exc}")
+
+    raise RuntimeError(
+        "Could not read the semantic model schema automatically. "
+        "Make sure the workspace is on a Fabric capacity or read-only admin metadata scanning is enabled in the Power BI Admin Portal. "
+        f"Details: {' | '.join(errors)}"
+    )
+
+
+def _clean_dax_column_name(raw_name: str) -> str:
+    """Turn Power BI executeQueries column names like 'Sales[Region]' or '[Total]' into clean names."""
+    name = str(raw_name).strip()
+    if "[" in name and name.endswith("]"):
+        inside = name[name.find("[") + 1 : -1].strip()
+        if inside:
+            return inside
+    return name
+
+
+def execute_dax_query(
+    config: PbiConfig,
+    workspace_id: str,
+    dataset_id: str,
+    dax_query: str,
+) -> Any:
+    """Run a DAX query via Power BI REST API executeQueries and return DataFrame or scalar."""
+    token = get_access_token(config, POWERBI_SCOPE)
+    url = f"{POWERBI_API_BASE}/groups/{workspace_id}/datasets/{dataset_id}/executeQueries"
+    body = {
+        "queries": [{"query": dax_query}],
+        "serializerSettings": {"includeNulls": True},
+    }
+    resp = requests.post(url, headers=_headers(token), json=body, timeout=45)
+    if not resp.ok:
+        raise RuntimeError(f"Power BI DAX error: {_extract_error(resp)}")
+
+    payload = resp.json()
+    results = payload.get("results", [])
+    if not results:
+        return pd.DataFrame()
+    first = results[0]
+    if first.get("error"):
+        raise RuntimeError(f"Power BI DAX error: {first['error'].get('message', first['error'])}")
+
+    tables = first.get("tables", [])
+    if not tables:
+        return pd.DataFrame()
+    rows = tables[0].get("rows", [])
+    if not rows:
+        return pd.DataFrame()
+
+    raw_df = pd.DataFrame(rows)
+    seen: Dict[str, int] = {}
+    cleaned_cols: List[str] = []
+    for col in raw_df.columns:
+        base = _clean_dax_column_name(col)
+        count = seen.get(base, 0)
+        seen[base] = count + 1
+        cleaned_cols.append(base if count == 0 else f"{base} ({count + 1})")
+    raw_df.columns = cleaned_cols
+
+    if len(raw_df) == 1 and len(raw_df.columns) == 1:
+        return raw_df.iloc[0, 0]
+    return raw_df
