@@ -442,6 +442,22 @@ def _fetch_schema_via_admin_scanner(
     )
 
 
+def _short_dtype(raw_dtype: Any) -> str:
+    val = str(raw_dtype or "").strip().lower()
+    mapping = {
+        "int64": "int",
+        "integer": "int",
+        "double": "float",
+        "decimal": "dec",
+        "boolean": "bool",
+        "datetime": "date",
+        "datetime64[ns]": "date",
+        "string": "str",
+        "object": "str",
+    }
+    return mapping.get(val, val or "str")
+
+
 def build_dax_schema_prompt(
     table_names: List[str],
     schema_df: pd.DataFrame,
@@ -449,43 +465,67 @@ def build_dax_schema_prompt(
     measures_df: pd.DataFrame,
     calc_columns_df: pd.DataFrame,
 ) -> str:
-    """Build a metadata-only schema prompt formatted for writing DAX queries."""
-    lines: List[str] = ["### TABLES AND COLUMNS (Power BI Semantic Model)"]
+    """Build a compact, metadata-only schema prompt formatted for DAX queries within tight LLM token budgets."""
+    rel_cols: set[Tuple[str, str]] = set()
+    if not relationships_df.empty:
+        for _, row in relationships_df.iterrows():
+            rel_cols.add((str(row.get("FromTableName", "")), str(row.get("FromColumnName", ""))))
+            rel_cols.add((str(row.get("ToTableName", "")), str(row.get("ToColumnName", ""))))
+
+    total_measures = 0 if measures_df.empty else len(measures_df)
+    include_short_expr = total_measures <= 30
+
+    lines: List[str] = ["### TABLES, COLUMNS & MEASURES (Power BI Semantic Model)"]
     for table_name in table_names:
-        lines.append(f"\nTable '{table_name}':")
+        col_parts: List[str] = []
         if not schema_df.empty and "TableName" in schema_df.columns:
             t_cols = schema_df[schema_df["TableName"] == table_name]
-            for _, row in t_cols.iterrows():
-                col_name = row.get("ColumnName", "")
-                dtype = row.get("PandasDataType", "string")
-                hidden = " [hidden]" if row.get("IsHidden") else ""
-                lines.append(f"  - '{table_name}'[{col_name}] ({dtype}){hidden}")
+            visible_cols = [
+                row for _, row in t_cols.iterrows()
+                if not bool(row.get("IsHidden")) or (table_name, str(row.get("ColumnName", ""))) in rel_cols
+            ]
+            chosen_cols = visible_cols if visible_cols else [row for _, row in t_cols.iterrows()]
+            for row in chosen_cols[:80]:
+                col_name = str(row.get("ColumnName", "")).strip()
+                dtype = _short_dtype(row.get("PandasDataType", "str"))
+                col_parts.append(f"{col_name}({dtype})")
+            if len(chosen_cols) > 80:
+                col_parts.append(f"...+{len(chosen_cols) - 80} more")
+
+        meas_parts: List[str] = []
+        if not measures_df.empty and "TableName" in measures_df.columns:
+            t_meas = measures_df[measures_df["TableName"] == table_name]
+            for _, row in t_meas.iterrows():
+                m_name = str(row.get("Name", "")).strip()
+                if not m_name:
+                    continue
+                if include_short_expr:
+                    expr = " ".join(str(row.get("Expression", "")).split())
+                    if expr and len(expr) <= 70:
+                        meas_parts.append(f"[{m_name}]={expr}")
+                        continue
+                meas_parts.append(f"[{m_name}]")
+
+        if not col_parts and not meas_parts:
+            continue
+
+        lines.append(f"\nTable '{table_name}':")
+        if col_parts:
+            lines.append(f"  Cols: {', '.join(col_parts)}")
+        if meas_parts:
+            lines.append(f"  Measures: {', '.join(meas_parts)}")
 
     if not relationships_df.empty:
-        lines.append("\n### RELATIONSHIPS")
+        rel_lines: List[str] = []
         for _, row in relationships_df.iterrows():
             ft = row.get("FromTableName", "?")
             fc = row.get("FromColumnName", "?")
             tt = row.get("ToTableName", "?")
             tc = row.get("ToColumnName", "?")
             active = "" if row.get("IsActive", True) else " [inactive]"
-            lines.append(f"  - '{ft}'[{fc}] -> '{tt}'[{tc}]{active}")
-
-    if not measures_df.empty:
-        lines.append("\n### DAX MEASURES (can be referenced directly as [MeasureName] in DAX queries)")
-        for _, row in measures_df.iterrows():
-            t_name = row.get("TableName", "")
-            m_name = row.get("Name", "")
-            expr = str(row.get("Expression", "")).strip().replace("\n", " ")
-            lines.append(f"  - [{m_name}] (on '{t_name}'): {expr}")
-
-    if not calc_columns_df.empty:
-        lines.append("\n### CALCULATED COLUMNS")
-        for _, row in calc_columns_df.iterrows():
-            t_name = row.get("TableName", "")
-            c_name = row.get("ColumnName", "")
-            expr = str(row.get("Expression", "")).strip().replace("\n", " ")
-            lines.append(f"  - '{t_name}'[{c_name}]: {expr}")
+            rel_lines.append(f"'{ft}'[{fc}]->'{tt}'[{tc}]{active}")
+        if rel_lines:
+            lines.append("\n### RELATIONSHIPS\n" + "; ".join(rel_lines[:80]))
 
     return "\n".join(lines)
 

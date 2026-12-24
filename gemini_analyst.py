@@ -503,6 +503,71 @@ def _generate_summary(
     return raw.strip()
 
 
+def _fit_schema_prompt(
+    schema_prompt: str,
+    question: str,
+    glossary: str = "",
+    max_chars: int = 14000,
+) -> str:
+    """Keep oversized schema prompts under tight free-tier TPM limits by prioritizing relevant tables."""
+    if len(schema_prompt) <= max_chars:
+        return schema_prompt
+
+    # Split into header + table sections (`\nTable ` or `\n### `)
+    rel_idx = schema_prompt.find("\n### RELATIONSHIPS")
+    rel_block = schema_prompt[rel_idx:] if rel_idx != -1 else ""
+    body = schema_prompt[:rel_idx] if rel_idx != -1 else schema_prompt
+
+    chunks = re.split(r"\n(?=Table [`'])", body)
+    header = chunks[0] if chunks else ""
+    table_blocks = chunks[1:] if len(chunks) > 1 else []
+    if not table_blocks:
+        return schema_prompt[:max_chars] + "\n... [schema truncated for token limit]"
+
+    query_tokens = {
+        tok for tok in re.findall(r"[a-z0-9_]{2,}", f"{question} {glossary}".lower())
+    }
+
+    scored: List[Tuple[int, int, str, str]] = []
+    for idx, block in enumerate(table_blocks):
+        first_line = block.splitlines()[0] if block else ""
+        lower_block = block.lower()
+        score = sum(3 if tok in first_line.lower() else 1 for tok in query_tokens if tok in lower_block)
+        # Slightly prefer blocks that define measures.
+        if "Measures:" in block:
+            score += 1
+        scored.append((score, -idx, first_line, block))
+
+    scored.sort(reverse=True)
+
+    budget = max_chars - len(header) - min(len(rel_block), 2500) - 400
+    selected_indices: List[int] = []
+    omitted_names: List[str] = []
+    used = 0
+    for _, neg_idx, first_line, block in scored:
+        idx = -neg_idx
+        cost = len(block) + 2
+        if used + cost <= budget or not selected_indices:
+            selected_indices.append(idx)
+            used += cost
+        else:
+            omitted_names.append(first_line.rstrip(":"))
+
+    selected_set = set(selected_indices)
+    ordered_blocks = [
+        table_blocks[i][:budget] if len(table_blocks[i]) > budget else table_blocks[i]
+        for i in range(len(table_blocks))
+        if i in selected_set
+    ]
+    parts = [header] + ordered_blocks
+    if omitted_names:
+        parts.append(f"\nOther tables omitted for token budget ({len(omitted_names)}): {', '.join(omitted_names[:40])}")
+    if rel_block:
+        parts.append(rel_block[:2500])
+    result = "\n\n".join(p for p in parts if p).strip()
+    return result[:max_chars] if len(result) > max_chars else result
+
+
 def _run_planned_query(
     *,
     api_key: str,
@@ -520,12 +585,15 @@ def _run_planned_query(
 ) -> AnalysisResult:
     history_context = _build_history_context(history)
     user_prompt = f"{history_context}Current question: {question}"
+    # Groq on-demand free tier has an 8K TPM cap; keep schema budget compact when using Groq.
+    max_schema_chars = 14000 if provider == "groq" else 48000
+    fitted_schema = _fit_schema_prompt(schema_prompt, question, glossary=glossary, max_chars=max_schema_chars)
 
     plan = _generate_plan(
         provider=provider,
         api_key=api_key,
         model_name=model_name,
-        schema_prompt=schema_prompt,
+        schema_prompt=fitted_schema,
         glossary=glossary,
         user_prompt=user_prompt,
         planner_mode=planner_mode,
@@ -566,7 +634,7 @@ def _run_planned_query(
                 provider=provider,
                 api_key=api_key,
                 model_name=model_name,
-                schema_prompt=schema_prompt,
+                schema_prompt=fitted_schema,
                 glossary=glossary,
                 user_prompt=retry_prompt,
                 planner_mode=planner_mode,
