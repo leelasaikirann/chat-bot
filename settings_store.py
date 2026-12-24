@@ -22,7 +22,7 @@ PROVIDER_ENV_VARS: Dict[str, str] = {
 }
 
 DEFAULT_MODEL_BY_PROVIDER: Dict[str, str] = {
-    "gemini": "gemini-4-hydrogen",
+    "gemini": "gemini-2.5-flash",
     "groq": "openai/gpt-oss-120b",
     "openrouter": "openrouter/free",
     "ollama": "qwen3.5:9b",
@@ -34,7 +34,7 @@ class AppPreferences:
     """Non-secret UI preferences persisted locally."""
 
     provider: str = "gemini"
-    model_name: str = "gemini-4-hydrogen"
+    model_name: str = "gemini-2.5-flash"
     privacy_mode: str = "schema_only"
     glossary: str = ""
     last_pbix_path: str = ""

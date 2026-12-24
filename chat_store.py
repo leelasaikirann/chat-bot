@@ -152,9 +152,13 @@ class ChatStore:
                 "role": "assistant",
                 "content": assistant_payload.get("answer_text", ""),
                 "python_code": assistant_payload.get("python_code", ""),
+                "query_language": assistant_payload.get("query_language", "python"),
                 "result": assistant_payload.get("result"),
                 "default_view": assistant_payload.get("default_view", "numbers"),
                 "follow_ups": assistant_payload.get("follow_ups", []),
+                "used_provider": assistant_payload.get("used_provider", ""),
+                "used_model": assistant_payload.get("used_model", ""),
+                "fallback_note": assistant_payload.get("fallback_note", ""),
                 "error": assistant_payload.get("error"),
             }
         )

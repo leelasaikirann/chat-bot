@@ -31,6 +31,8 @@ from gemini_analyst import (
     ChartSpec,
     ask_dax_question,
     ask_question,
+    filter_active_models,
+    is_model_in_cooldown,
     verify_and_list_models,
 )
 from pbi_service import (
@@ -581,6 +583,12 @@ def _model_summary(model: Optional[LoadedModel]) -> Optional[Dict[str, Any]]:
     }
 
 
+def _active_models_for(provider: str) -> List[str]:
+    base = filter_active_models(provider, list(state.models_by_provider.get(provider, [])))
+    active = [m for m in base if not is_model_in_cooldown(provider, m)]
+    return active or base
+
+
 def _provider_status_map(sess: UserSession) -> Dict[str, Dict[str, Any]]:
     cloud = is_cloud_mode()
     result: Dict[str, Dict[str, Any]] = {}
@@ -588,12 +596,16 @@ def _provider_status_map(sess: UserSession) -> Dict[str, Dict[str, Any]]:
         if cloud and p == "ollama":
             continue
         key = sess.api_keys.get(p, "")
+        models = _active_models_for(p)
+        default_m = DEFAULT_MODEL_BY_PROVIDER[p]
+        if models and default_m not in models:
+            default_m = models[0]
         result[p] = {
             "requires_key": bool(env_var),
             "has_key": bool(key) if env_var else True,
             "masked_key": mask_api_key(key) if env_var else "Local",
-            "models": state.models_by_provider.get(p, []),
-            "default_model": DEFAULT_MODEL_BY_PROVIDER[p],
+            "models": models,
+            "default_model": default_m,
         }
     return result
 
@@ -700,14 +712,18 @@ def get_status(request: Request, response: Response) -> Dict[str, Any]:
         active_key = sess.api_keys.get(provider, "")
         requires_key = bool(PROVIDER_ENV_VARS.get(provider))
         active_session = sess.chat_store.get_active_session()
+        avail_models = _active_models_for(provider)
+        selected_model = sess.prefs.model_name
+        if avail_models and selected_model not in avail_models:
+            selected_model = avail_models[0]
         return {
             "username": sess.username,
             "provider": provider,
             "providers": _provider_status_map(sess),
             "has_api_key": bool(active_key) if requires_key else True,
             "masked_api_key": mask_api_key(active_key),
-            "model_name": sess.prefs.model_name,
-            "available_models": state.models_by_provider.get(provider, []),
+            "model_name": selected_model,
+            "available_models": avail_models,
             "privacy_mode": sess.prefs.privacy_mode,
             "glossary": sess.prefs.glossary,
             "last_pbix_path": "" if cloud else sess.prefs.last_pbix_path,
@@ -779,7 +795,8 @@ def refresh_models(request: Request, response: Response, provider: Optional[str]
 
     with state.lock:
         state.models_by_provider[active_provider] = models
-        return {"ok": True, "available_models": models}
+        filtered = _active_models_for(active_provider)
+        return {"ok": True, "available_models": filtered}
 
 
 @app.post("/api/settings/preferences")
@@ -980,6 +997,7 @@ def chat(req: ChatRequest, request: Request, response: Response) -> Dict[str, An
 
     sess, new_cookie = _resolve_session(request)
     _attach_anon_cookie(response, request, new_cookie)
+    cloud = is_cloud_mode()
     with state.lock:
         provider = (req.provider or sess.prefs.provider).strip().lower()
         api_key = sess.api_keys.get(provider, "")
@@ -987,6 +1005,15 @@ def chat(req: ChatRequest, request: Request, response: Response) -> Dict[str, An
         model_name = req.model_name or sess.prefs.model_name
         privacy_mode = req.privacy_mode or sess.prefs.privacy_mode
         glossary = req.glossary if req.glossary is not None else sess.prefs.glossary
+
+        fallback_providers: Dict[str, Tuple[str, List[str]]] = {}
+        for p, env_var in PROVIDER_ENV_VARS.items():
+            if cloud and p == "ollama":
+                continue
+            p_key = sess.api_keys.get(p, "")
+            if env_var and not p_key:
+                continue
+            fallback_providers[p] = (p_key, _active_models_for(p))
 
         if req.edit_index is not None:
             sess.chat_store.truncate_active_from(req.edit_index)
@@ -997,10 +1024,10 @@ def chat(req: ChatRequest, request: Request, response: Response) -> Dict[str, An
         sess.prefs.model_name = model_name
         sess.prefs.privacy_mode = privacy_mode
         sess.prefs.glossary = glossary
-        if sess.persistent and not is_cloud_mode():
+        if sess.persistent and not cloud:
             save_preferences(sess.prefs)
 
-    if PROVIDER_ENV_VARS.get(provider) and not api_key:
+    if PROVIDER_ENV_VARS.get(provider) and not api_key and not fallback_providers:
         raise HTTPException(status_code=400, detail=f"Please save your {provider} API key first.")
     if loaded is None:
         raise HTTPException(status_code=400, detail="Please connect a Power BI model or load a .pbix file first.")
@@ -1025,6 +1052,7 @@ def chat(req: ChatRequest, request: Request, response: Response) -> Dict[str, An
                 glossary=glossary,
                 schema_only_privacy=schema_only,
                 provider=provider,
+                fallback_providers=fallback_providers,
             )
         else:
             res = ask_question(
@@ -1037,6 +1065,7 @@ def chat(req: ChatRequest, request: Request, response: Response) -> Dict[str, An
                 glossary=glossary,
                 schema_only_privacy=schema_only,
                 provider=provider,
+                fallback_providers=fallback_providers,
             )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"LLM API error ({provider}): {exc}") from exc
@@ -1065,6 +1094,9 @@ def chat(req: ChatRequest, request: Request, response: Response) -> Dict[str, An
         "result": serialized_result,
         "default_view": default_view,
         "follow_ups": res.follow_ups[:3],
+        "used_provider": res.used_provider or provider,
+        "used_model": res.used_model or model_name,
+        "fallback_note": res.fallback_note,
         "error": res.error,
     }
     stored_payload = {**payload, "result": stored_result}

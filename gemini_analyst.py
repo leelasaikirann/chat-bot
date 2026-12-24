@@ -7,6 +7,8 @@ import datetime
 import json
 import math
 import re
+import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
@@ -18,17 +20,21 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 DEFAULT_GEMINI_MODELS = [
-    "gemini-4-hydrogen",
-    "gemini-3.8-flash",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
     "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
 ]
 
 DEFAULT_MODELS_BY_PROVIDER: Dict[str, List[str]] = {
     "gemini": DEFAULT_GEMINI_MODELS,
     "groq": [
         "openai/gpt-oss-120b",
-        "openai/gpt-oss-20b",
         "qwen/qwen3.8-27b",
+        "openai/gpt-oss-20b",
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
     ],
     "openrouter": [
         "openrouter/free",
@@ -40,6 +46,33 @@ DEFAULT_MODELS_BY_PROVIDER: Dict[str, List[str]] = {
         "gemma4:12b",
     ],
 }
+
+GEMINI_SKIP_SUBSTRINGS = (
+    "-image",
+    "nano-banana",
+    "omni-",
+    "-tts",
+    "-audio",
+    "embedding",
+    "robotics",
+    "computer-use",
+    "deep-research",
+)
+
+GEMINI_ZERO_QUOTA_MODELS = {
+    "gemini-4-neon",
+}
+
+GROQ_SKIP_SUBSTRINGS = (
+    "whisper",
+    "guard",
+    "orpheus",
+    "tts",
+    "compound",
+)
+
+_MODEL_COOLDOWN: Dict[Tuple[str, str], float] = {}
+_COOLDOWN_LOCK = threading.Lock()
 
 OPENAI_COMPAT_BASE_URLS: Dict[str, str] = {
     "groq": "https://api.groq.com/openai/v1",
@@ -143,6 +176,9 @@ class AnalysisResult:
     chart: Optional[ChartSpec] = None
     follow_ups: List[str] = field(default_factory=list)
     error: Optional[str] = None
+    used_provider: str = ""
+    used_model: str = ""
+    fallback_note: str = ""
 
 
 def validate_safe_code(code: str) -> None:
@@ -213,12 +249,50 @@ def list_available_models(api_key: str, provider: str = "gemini") -> List[str]:
     return models
 
 
+def is_model_in_cooldown(provider: str, model_name: str) -> bool:
+    key = (provider.strip().lower(), model_name.strip())
+    with _COOLDOWN_LOCK:
+        until = _MODEL_COOLDOWN.get(key, 0.0)
+        if until <= time.time():
+            _MODEL_COOLDOWN.pop(key, None)
+            return False
+        return True
+
+
+def mark_model_cooldown(provider: str, model_name: str, seconds: int) -> None:
+    if seconds <= 0:
+        return
+    key = (provider.strip().lower(), model_name.strip())
+    with _COOLDOWN_LOCK:
+        _MODEL_COOLDOWN[key] = time.time() + seconds
+
+
+def filter_active_models(provider: str, models: List[str]) -> List[str]:
+    p = provider.strip().lower()
+    cleaned: List[str] = []
+    seen: set[str] = set()
+    for m in models:
+        name = str(m).strip()
+        if not name or name in seen:
+            continue
+        lower = name.lower()
+        if p == "gemini":
+            if name in GEMINI_ZERO_QUOTA_MODELS or any(s in lower for s in GEMINI_SKIP_SUBSTRINGS):
+                continue
+        elif p == "groq":
+            if any(s in lower for s in GROQ_SKIP_SUBSTRINGS):
+                continue
+        seen.add(name)
+        cleaned.append(name)
+    return cleaned
+
+
 def verify_and_list_models(
     api_key: str,
     provider: str = "gemini",
 ) -> Tuple[List[str], Optional[str]]:
-    """Verify credentials for the given provider and return (models, error)."""
-    defaults = list(DEFAULT_MODELS_BY_PROVIDER.get(provider, DEFAULT_GEMINI_MODELS))
+    """Verify credentials for the given provider and return active chat models and optional error."""
+    defaults = filter_active_models(provider, list(DEFAULT_MODELS_BY_PROVIDER.get(provider, DEFAULT_GEMINI_MODELS)))
 
     if provider == "gemini":
         try:
@@ -234,11 +308,11 @@ def verify_and_list_models(
                     not methods or any("generateContent" in m for m in methods)
                 ):
                     names.append(short_name)
-            if not names:
+            filtered = filter_active_models("gemini", sorted(set(names)))
+            if not filtered:
                 return defaults, None
-            sorted_names = sorted(set(names))
-            prioritized = [m for m in defaults if m in sorted_names]
-            remaining = [m for m in sorted_names if m not in prioritized]
+            prioritized = [m for m in defaults if m in filtered]
+            remaining = [m for m in filtered if m not in prioritized]
             return prioritized + remaining, None
         except Exception as exc:
             return defaults, str(exc)
@@ -257,7 +331,8 @@ def verify_and_list_models(
             msg = _extract_http_error(resp)
             return defaults, msg
         payload = resp.json()
-        raw_ids = [item.get("id", "") for item in payload.get("data", []) if item.get("id")]
+        raw_items = [item for item in payload.get("data", []) if item.get("id")]
+        raw_ids = [item["id"] for item in raw_items if item.get("active", True) is not False]
 
         if provider == "openrouter":
             free_ids = sorted(
@@ -271,14 +346,7 @@ def verify_and_list_models(
             return (free_ids or defaults), None
 
         if provider == "groq":
-            # Exclude whisper/tts/guard models from chat dropdown.
-            chat_ids = sorted(
-                {
-                    m
-                    for m in raw_ids
-                    if not any(skip in m.lower() for skip in ("whisper", "guard", "orpheus"))
-                }
-            )
+            chat_ids = filter_active_models("groq", sorted(set(raw_ids)))
             prioritized = [m for m in defaults if m in chat_ids]
             remaining = [m for m in chat_ids if m not in prioritized]
             return (prioritized + remaining) or defaults, None
@@ -568,6 +636,134 @@ def _fit_schema_prompt(
     return result[:max_chars] if len(result) > max_chars else result
 
 
+def _classify_llm_error(exc: Exception) -> Tuple[bool, bool, int]:
+    """Return (provider_key_broken, retryable, cooldown_seconds)."""
+    msg = str(exc).lower()
+    if any(
+        tok in msg
+        for tok in ("api_key_invalid", "api key not valid", "invalid api key", "http 401", "unauthorized")
+    ):
+        return True, True, 0
+    if any(
+        tok in msg
+        for tok in (
+            "limit: 0",
+            "model_not_found",
+            "decommissioned",
+            "http 404",
+            "does not exist",
+            "not found",
+            "not supported for generatecontent",
+        )
+    ):
+        return False, True, 3600
+    if any(
+        tok in msg
+        for tok in (
+            "429",
+            "resource_exhausted",
+            "rate limit",
+            "rate_limit",
+            "quota",
+            "413",
+            "request too large",
+            "tokens per minute",
+            "context_length",
+        )
+    ):
+        return False, True, 60
+    if any(tok in msg for tok in ("500", "502", "503", "504", "timeout", "timed out", "overloaded", "connection")):
+        return False, True, 15
+    return False, True, 10
+
+
+def _build_model_candidates(
+    primary_provider: str,
+    primary_key: str,
+    primary_model: str,
+    fallback_providers: Optional[Dict[str, Tuple[str, List[str]]]] = None,
+) -> List[Tuple[str, str, str]]:
+    """Build ordered (provider, api_key, model) candidates starting with the selected model."""
+    p_map: Dict[str, Tuple[str, List[str]]] = dict(fallback_providers or {})
+    if primary_provider not in p_map:
+        p_map[primary_provider] = (primary_key, list(DEFAULT_MODELS_BY_PROVIDER.get(primary_provider, [])))
+
+    candidates: List[Tuple[str, str, str]] = []
+    seen: set[Tuple[str, str]] = set()
+
+    def _add(prov: str, key: str, model: str, allow_cooldown: bool = False) -> None:
+        m = str(model).strip()
+        if not m or (prov, m) in seen:
+            return
+        if not allow_cooldown and is_model_in_cooldown(prov, m):
+            return
+        seen.add((prov, m))
+        candidates.append((prov, key, m))
+
+    # Always try the user's explicit primary selection first.
+    if primary_model:
+        _add(primary_provider, primary_key, primary_model, allow_cooldown=True)
+
+    provider_order = [primary_provider] + [
+        p for p in ("gemini", "groq", "openrouter", "ollama") if p != primary_provider and p in p_map
+    ]
+    for prov in provider_order:
+        key, model_list = p_map.get(prov, ("", []))
+        if prov != "ollama" and not str(key or "").strip():
+            continue
+        combined = filter_active_models(
+            prov,
+            list(model_list) + list(DEFAULT_MODELS_BY_PROVIDER.get(prov, [])),
+        )
+        for m in combined:
+            _add(prov, key, m, allow_cooldown=False)
+
+    return candidates
+
+
+def _invoke_with_fallback(
+    *,
+    candidates: List[Tuple[str, str, str]],
+    schema_prompt: str,
+    question: str,
+    glossary: str,
+    runner: Any,
+    max_attempts: int = 8,
+) -> Tuple[Any, str, str]:
+    """Run an LLM call across fallback candidates until one succeeds."""
+    fitted_cache: Dict[str, str] = {}
+    broken_providers: set[str] = set()
+    errors: List[str] = []
+    attempts = 0
+
+    for prov, key, model in candidates:
+        if prov in broken_providers:
+            continue
+        if attempts >= max_attempts:
+            break
+        attempts += 1
+
+        if prov not in fitted_cache:
+            max_chars = 14000 if prov == "groq" else 48000
+            fitted_cache[prov] = _fit_schema_prompt(schema_prompt, question, glossary=glossary, max_chars=max_chars)
+
+        try:
+            res = runner(prov, key, model, fitted_cache[prov])
+            return res, prov, model
+        except Exception as exc:
+            provider_broken, retryable, cooldown_s = _classify_llm_error(exc)
+            if provider_broken:
+                broken_providers.add(prov)
+            elif cooldown_s > 0:
+                mark_model_cooldown(prov, model, cooldown_s)
+            errors.append(f"{prov}/{model}: {exc}")
+            if not retryable:
+                break
+
+    summary = errors[-1] if len(errors) == 1 else " | ".join(errors[:4])
+    raise RuntimeError(summary or "No available models succeeded.")
+
+
 def _run_planned_query(
     *,
     api_key: str,
@@ -582,23 +778,33 @@ def _run_planned_query(
     planner_mode: str,
     retry_hint: str,
     error_prefix: str,
+    fallback_providers: Optional[Dict[str, Tuple[str, List[str]]]] = None,
 ) -> AnalysisResult:
     history_context = _build_history_context(history)
     user_prompt = f"{history_context}Current question: {question}"
-    # Groq on-demand free tier has an 8K TPM cap; keep schema budget compact when using Groq.
-    max_schema_chars = 14000 if provider == "groq" else 48000
-    fitted_schema = _fit_schema_prompt(schema_prompt, question, glossary=glossary, max_chars=max_schema_chars)
 
-    plan = _generate_plan(
-        provider=provider,
-        api_key=api_key,
-        model_name=model_name,
-        schema_prompt=fitted_schema,
+    candidates = _build_model_candidates(provider, api_key, model_name, fallback_providers)
+    plan, used_provider, used_model = _invoke_with_fallback(
+        candidates=candidates,
+        schema_prompt=schema_prompt,
+        question=question,
         glossary=glossary,
-        user_prompt=user_prompt,
-        planner_mode=planner_mode,
+        runner=lambda prov, key, mod, sch: _generate_plan(
+            provider=prov,
+            api_key=key,
+            model_name=mod,
+            schema_prompt=sch,
+            glossary=glossary,
+            user_prompt=user_prompt,
+            planner_mode=planner_mode,
+        ),
     )
     clean_follow_ups = [str(q).strip() for q in (plan.follow_ups or []) if str(q).strip()][:3]
+
+    def _fallback_note(final_prov: str, final_mod: str) -> str:
+        if (final_prov, final_mod) == (provider, model_name):
+            return ""
+        return f"Auto-switched from {provider}/{model_name} to {final_prov}/{final_mod}"
 
     if not plan.needs_code or not plan.python_code.strip():
         return AnalysisResult(
@@ -606,6 +812,9 @@ def _run_planned_query(
             python_code="",
             result_data=None,
             follow_ups=clean_follow_ups,
+            used_provider=used_provider,
+            used_model=used_model,
+            fallback_note=_fallback_note(used_provider, used_model),
         )
 
     code = plan.python_code.strip()
@@ -623,6 +832,9 @@ def _run_planned_query(
                     python_code=code,
                     result_data=None,
                     error=last_error,
+                    used_provider=used_provider,
+                    used_model=used_model,
+                    fallback_note=_fallback_note(used_provider, used_model),
                 )
             retry_prompt = (
                 f"{user_prompt}\n\n"
@@ -630,14 +842,21 @@ def _run_planned_query(
                 f"Previous code:\n{code}\n\n"
                 f"{retry_hint}"
             )
-            plan = _generate_plan(
-                provider=provider,
-                api_key=api_key,
-                model_name=model_name,
-                schema_prompt=fitted_schema,
+            retry_candidates = _build_model_candidates(used_provider, api_key if used_provider == provider else (fallback_providers or {}).get(used_provider, (api_key, []))[0], used_model, fallback_providers)
+            plan, used_provider, used_model = _invoke_with_fallback(
+                candidates=retry_candidates,
+                schema_prompt=schema_prompt,
+                question=question,
                 glossary=glossary,
-                user_prompt=retry_prompt,
-                planner_mode=planner_mode,
+                runner=lambda prov, key, mod, sch: _generate_plan(
+                    provider=prov,
+                    api_key=key,
+                    model_name=mod,
+                    schema_prompt=sch,
+                    glossary=glossary,
+                    user_prompt=retry_prompt,
+                    planner_mode=planner_mode,
+                ),
             )
             code = plan.python_code.strip()
 
@@ -650,14 +869,29 @@ def _run_planned_query(
             result_data=result_data,
             chart=plan.chart,
             follow_ups=clean_follow_ups,
+            used_provider=used_provider,
+            used_model=used_model,
+            fallback_note=_fallback_note(used_provider, used_model),
         )
 
-    summary = _generate_summary(
-        provider=provider,
-        api_key=api_key,
-        model_name=model_name,
+    summary_candidates = _build_model_candidates(
+        used_provider,
+        api_key if used_provider == provider else (fallback_providers or {}).get(used_provider, (api_key, []))[0],
+        used_model,
+        fallback_providers,
+    )
+    summary, used_provider, used_model = _invoke_with_fallback(
+        candidates=summary_candidates,
+        schema_prompt=schema_prompt,
         question=question,
-        result_data=result_data,
+        glossary=glossary,
+        runner=lambda prov, key, mod, _sch: _generate_summary(
+            provider=prov,
+            api_key=key,
+            model_name=mod,
+            question=question,
+            result_data=result_data,
+        ),
     )
     return AnalysisResult(
         answer_text=summary,
@@ -665,6 +899,9 @@ def _run_planned_query(
         result_data=result_data,
         chart=plan.chart,
         follow_ups=clean_follow_ups,
+        used_provider=used_provider,
+        used_model=used_model,
+        fallback_note=_fallback_note(used_provider, used_model),
     )
 
 
@@ -678,6 +915,7 @@ def ask_question(
     glossary: str = "",
     schema_only_privacy: bool = True,
     provider: str = "gemini",
+    fallback_providers: Optional[Dict[str, Tuple[str, List[str]]]] = None,
 ) -> AnalysisResult:
     """Plan, execute locally, and optionally summarize a question against the PBIX model."""
     return _run_planned_query(
@@ -693,6 +931,7 @@ def ask_question(
         planner_mode="pandas",
         retry_hint="Fix the code using only the available `tables`, `pd`, `np`, `math`, and `datetime`.",
         error_prefix="Could not execute the generated query",
+        fallback_providers=fallback_providers,
     )
 
 
@@ -706,6 +945,7 @@ def ask_dax_question(
     glossary: str = "",
     schema_only_privacy: bool = True,
     provider: str = "gemini",
+    fallback_providers: Optional[Dict[str, Tuple[str, List[str]]]] = None,
 ) -> AnalysisResult:
     """Plan, execute via Power BI REST executeQueries, and optionally summarize a DAX question."""
     return _run_planned_query(
@@ -721,4 +961,5 @@ def ask_dax_question(
         planner_mode="dax",
         retry_hint="Fix the DAX query using only the tables, columns, and measures from the schema.",
         error_prefix="Could not execute the generated DAX query",
+        fallback_providers=fallback_providers,
     )
