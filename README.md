@@ -69,6 +69,7 @@ Clone https://github.com/leelasaikirann/chat-bot.git into a local folder, create
    - `GROQ_API_KEY` = your `gsk_...` key (and/or `GEMINI_API_KEY`, `OPENROUTER_API_KEY`)
    - `APP_USERS` = per-user logins in `kiran:pass1,anita:pass2` format (or `APP_PASSWORD` for a single shared password)
    - `PBI_TENANT_ID`, `PBI_CLIENT_ID`, `PBI_CLIENT_SECRET` = optional Azure App Registration (Service Principal) credentials to query published Power BI / Fabric Semantic Models directly without uploading `.pbix` files
+   - `CUSTOM_INSTRUCTIONS` = optional default output/formatting rules applied automatically for every user (combined with per-user notes in Settings Section 4)
 4. Open the generated `https://...onrender.com` URL, sign in, and upload a `.pbix` file (under 20 MB, with **Low memory mode** checked) via **Settings > Browse / Drop**.
 
 ## Run Tests

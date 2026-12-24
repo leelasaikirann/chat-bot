@@ -6,6 +6,7 @@ import ast
 import datetime
 import json
 import math
+import os
 import re
 import threading
 import time
@@ -369,13 +370,42 @@ def _extract_http_error(resp: requests.Response) -> str:
     return f"HTTP {resp.status_code}: {resp.text[:300]}"
 
 
+DEFAULT_OUTPUT_INSTRUCTIONS = (
+    "Write in plain, natural human language.\n"
+    "Avoid buzzwords, corporate jargon, filler phrases, and em dashes. "
+    "Use simple commas, periods, or parentheses instead.\n"
+    "Start with the direct answer in the first sentence.\n"
+    "Format currency with $ and comma separators, rounded to 2 decimal places (example: $1,234.56).\n"
+    "Format counts and quantities as whole numbers with comma separators (example: 1,250 units).\n"
+    "Format percentages with 2 decimal places (example: 14.25%).\n"
+    "Format dates as Mon DD, YYYY (example: Dec 24, 2026).\n"
+    "When listing items, put a blank line before the list and put every item on its own new line.\n"
+    "Never show raw words like NaN, None, null, or Empty DataFrame. Use N/A or plain text instead.\n"
+    "Use only the numbers in the computed result. Do not guess causes that are not in the data.\n"
+    "Keep the written answer brief when a table or chart already shows the details."
+)
+
+
+def _compose_output_instructions(glossary: str = "") -> str:
+    """Combine built-in style rules, optional env defaults, and per-user notes."""
+    parts: List[str] = [DEFAULT_OUTPUT_INSTRUCTIONS]
+    env_rules = os.getenv("CUSTOM_INSTRUCTIONS", "").strip()
+    if env_rules:
+        parts.append(env_rules)
+    user_notes = glossary.strip()
+    if user_notes:
+        parts.append(user_notes)
+    return "\n".join(parts)
+
+
 def _build_planner_system_prompt(
     schema_prompt: str,
     glossary: str,
     include_json_schema: bool,
     planner_mode: str = "pandas",
 ) -> str:
-    glossary_block = f"\n### BUSINESS NOTES / GLOSSARY\n{glossary.strip()}\n" if glossary.strip() else ""
+    instructions_text = _compose_output_instructions(glossary)
+    glossary_block = f"\n### OUTPUT STYLE & BUSINESS NOTES\n{instructions_text}\n"
     code_field_desc = (
         "string of executable DAX query starting with EVALUATE (empty string if needs_code is false)"
         if planner_mode == "dax"
@@ -543,11 +573,14 @@ def _generate_summary(
     model_name: str,
     question: str,
     result_data: Any,
+    glossary: str = "",
 ) -> str:
     preview = format_result_preview(result_data)
+    instructions_text = _compose_output_instructions(glossary)
     summary_prompt = (
         f"User question: {question}\n\n"
-        f"Computed result from local Power BI data:\n{preview}\n\n"
+        f"Computed result from Power BI data:\n{preview}\n\n"
+        f"Follow these output instructions:\n{instructions_text}\n\n"
         "Write a clear, concise answer directly addressing the question using only the numbers above."
     )
     if provider == "gemini":
@@ -563,7 +596,7 @@ def _generate_summary(
         provider=provider,
         api_key=api_key,
         model_name=model_name,
-        system_prompt="You summarize tabular query results clearly and concisely.",
+        system_prompt=f"You summarize tabular query results clearly and concisely.\n{instructions_text}",
         user_prompt=summary_prompt,
         expect_json=False,
         temperature=0.2,
@@ -891,6 +924,7 @@ def _run_planned_query(
             model_name=mod,
             question=question,
             result_data=result_data,
+            glossary=glossary,
         ),
     )
     return AnalysisResult(

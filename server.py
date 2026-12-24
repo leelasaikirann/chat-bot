@@ -97,6 +97,10 @@ def get_app_password() -> str:
     return os.getenv("APP_PASSWORD", "").strip()
 
 
+def get_global_output_instructions() -> str:
+    return os.getenv("CUSTOM_INSTRUCTIONS", "").strip()
+
+
 def get_app_users() -> Dict[str, str]:
     """Parse APP_USERS env var ('alice:pass1,bob:pass2') into lowercase_username -> password."""
     raw = os.getenv("APP_USERS", "").strip()
@@ -737,6 +741,7 @@ def get_status(request: Request, response: Response) -> Dict[str, Any]:
             "auth_required": is_auth_required(),
             "users_mode": bool(get_app_users()),
             "pbi_configured": sess.pbi_config.is_configured(),
+            "has_global_instructions": bool(get_global_output_instructions()),
         }
 
 
@@ -1027,6 +1032,9 @@ def chat(req: ChatRequest, request: Request, response: Response) -> Dict[str, An
         if sess.persistent and not cloud:
             save_preferences(sess.prefs)
 
+    global_inst = get_global_output_instructions()
+    effective_instructions = "\n\n".join(part for part in (global_inst, glossary.strip()) if part)
+
     if PROVIDER_ENV_VARS.get(provider) and not api_key and not fallback_providers:
         raise HTTPException(status_code=400, detail=f"Please save your {provider} API key first.")
     if loaded is None:
@@ -1049,7 +1057,7 @@ def chat(req: ChatRequest, request: Request, response: Response) -> Dict[str, An
                     dax,
                 ),
                 history=history_snapshot,
-                glossary=glossary,
+                glossary=effective_instructions,
                 schema_only_privacy=schema_only,
                 provider=provider,
                 fallback_providers=fallback_providers,
@@ -1062,7 +1070,7 @@ def chat(req: ChatRequest, request: Request, response: Response) -> Dict[str, An
                 schema_prompt=loaded.schema_prompt,
                 tables=loaded.tables,
                 history=history_snapshot,
-                glossary=glossary,
+                glossary=effective_instructions,
                 schema_only_privacy=schema_only,
                 provider=provider,
                 fallback_providers=fallback_providers,
