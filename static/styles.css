@@ -1189,7 +1189,6 @@ textarea:focus {
   display: inline-flex;
   background: var(--surface-alt);
   border: var(--border-thin);
-  box-shadow: var(--shadow-sm);
   border-radius: var(--radius);
   padding: 3px;
   gap: 4px;
@@ -1221,7 +1220,6 @@ textarea:focus {
 .metric-box {
   background: var(--blue-light);
   border: var(--border-thin);
-  box-shadow: var(--shadow-sm);
   border-radius: var(--radius);
   padding: 13px 16px;
   display: inline-block;
@@ -1263,6 +1261,17 @@ td {
   text-align: left;
   padding: 8px 12px;
   border-bottom: 1.5px solid var(--ink);
+}
+
+td.num-cell {
+  text-align: right;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+td.muted-cell {
+  color: var(--muted);
+}
   border-right: 1px solid var(--ink);
   white-space: nowrap;
 }
@@ -1693,6 +1702,15 @@ tbody tr:nth-child(even) {
   font-size: 11px;
   color: var(--muted);
   margin-top: 2px;
+}
+
+.fallback-note {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--surface-alt);
+  border-left: 3px solid var(--orange);
+  padding: 4px 8px;
 }
 
 @media (max-width: 900px) {

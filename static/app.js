@@ -679,6 +679,46 @@ function renderInteractiveChart(container, result, chartCfg, msgIndex) {
   container.appendChild(panel);
 }
 
+function formatTableCell(cell) {
+  if (cell === null || cell === undefined || cell === "") {
+    return { text: "N/A", isNumeric: false, isMuted: true };
+  }
+  if (typeof cell === "number") {
+    if (!Number.isFinite(cell)) return { text: "N/A", isNumeric: false, isMuted: true };
+    if (Number.isInteger(cell)) {
+      return { text: cell.toLocaleString(), isNumeric: true, isMuted: false };
+    }
+    const maxFrac = Math.abs(cell) > 0 && Math.abs(cell) < 0.05 ? 4 : 2;
+    return {
+      text: cell.toLocaleString(undefined, {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: maxFrac,
+      }),
+      isNumeric: true,
+      isMuted: false,
+    };
+  }
+  const str = String(cell).trim();
+  if (/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(str)) {
+    const parsed = new Date(str.length === 10 ? `${str}T00:00:00` : str);
+    if (!Number.isNaN(parsed.getTime())) {
+      return {
+        text: parsed.toLocaleDateString("en-US", {
+          month: "short",
+          day: "2-digit",
+          year: "numeric",
+        }),
+        isNumeric: false,
+        isMuted: false,
+      };
+    }
+  }
+  if (str.toLowerCase() === "nan" || str.toLowerCase() === "none" || str.toLowerCase() === "null") {
+    return { text: "N/A", isNumeric: false, isMuted: true };
+  }
+  return { text: str, isNumeric: false, isMuted: false };
+}
+
 function renderResultBlock(result, msgIndex, defaultView = "numbers") {
   const frag = document.createDocumentFragment();
   if (!result) return frag;
@@ -721,7 +761,16 @@ function renderResultBlock(result, msgIndex, defaultView = "numbers") {
     wrap.className = "table-wrap";
     const thead = `<tr>${result.columns.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr>`;
     const tbody = result.rows
-      .map((r) => `<tr>${r.map((cell) => `<td>${escapeHtml(cell ?? "")}</td>`).join("")}</tr>`)
+      .map(
+        (r) =>
+          `<tr>${r
+            .map((cell) => {
+              const fmt = formatTableCell(cell);
+              const cls = fmt.isNumeric ? ' class="num-cell"' : fmt.isMuted ? ' class="muted-cell"' : "";
+              return `<td${cls}>${escapeHtml(fmt.text)}</td>`;
+            })
+            .join("")}</tr>`
+      )
       .join("");
     wrap.innerHTML = `<table><thead>${thead}</thead><tbody>${tbody}</tbody></table>`;
     numbersPane.appendChild(wrap);
@@ -882,6 +931,7 @@ function renderMessages(messages) {
           result: msg.result || null,
           default_view: msg.default_view || "numbers",
           follow_ups: msg.follow_ups || [],
+          fallback_note: msg.fallback_note || "",
         },
         idx
       );
@@ -1082,7 +1132,15 @@ function buildReportTableHtml(result) {
     const head = `<tr>${result.columns.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr>`;
     const body = result.rows
       .slice(0, 100)
-      .map((r) => `<tr>${r.map((cell) => `<td>${escapeHtml(cell ?? "")}</td>`).join("")}</tr>`)
+      .map(
+        (r) =>
+          `<tr>${r
+            .map((cell) => {
+              const fmt = formatTableCell(cell);
+              return `<td>${escapeHtml(fmt.text)}</td>`;
+            })
+            .join("")}</tr>`
+      )
       .join("");
     let chartHtml = "";
     if (result.chart) {
@@ -1230,6 +1288,13 @@ function appendAssistantMessage(data, msgIndex, isThinking = false) {
       wrap.append(pre, copyBtn);
       details.append(summary, wrap);
       card.appendChild(details);
+    }
+
+    if (data.fallback_note) {
+      const fbBadge = document.createElement("div");
+      fbBadge.className = "fallback-note";
+      fbBadge.textContent = data.fallback_note;
+      card.appendChild(fbBadge);
     }
 
     const userQuestion = getUserQuestionForIndex(msgIndex);
@@ -1458,6 +1523,19 @@ async function loadInitialApp() {
     selectSourceTab("pbi");
   }
   await tryAutoConnectFromUrl(status);
+  // Refresh active models silently so inactive/retired models are filtered out.
+  if (appState.hasApiKey) {
+    apiJson(`/api/settings/refresh-models?provider=${encodeURIComponent(appState.provider)}`, {
+      method: "POST",
+    })
+      .then((res) => {
+        if (res?.available_models?.length && appState.providers[appState.provider]) {
+          appState.providers[appState.provider].models = res.available_models;
+          populateModels(res.available_models, els.modelSelect.value);
+        }
+      })
+      .catch(() => {});
+  }
 }
 
 async function init() {
@@ -1991,6 +2069,7 @@ async function submitQuestion(text, editIndex = null) {
       result: res.result || null,
       default_view: res.default_view || "numbers",
       follow_ups: res.follow_ups || [],
+      fallback_note: res.fallback_note || "",
     };
     appendAssistantMessage(res, assistantMsgIdx);
     appState.messageCount = assistantMsgIdx + 1;

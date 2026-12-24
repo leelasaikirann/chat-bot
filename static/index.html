@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;700&family=Space+Mono:wght@400;700&family=Syne:wght@700;800&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=11" />
+  <link rel="stylesheet" href="/static/styles.css?v=13" />
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -344,12 +344,12 @@
 
         <section class="panel">
           <div class="panel-title">
-            <span class="step-num">4</span> Business Notes (Optional)
+            <span class="step-num">4</span> Output Instructions &amp; Business Notes
           </div>
           <textarea
             id="glossary-input"
             rows="3"
-            placeholder="Example: Revenue means Sum of NetAmount. Exclude Status == 'Cancelled'."
+            placeholder="Example: Keep answers under 4 bullets. Show currency in USD. Revenue = SUM(Sales[NetAmount])."
           ></textarea>
         </section>
       </div>
@@ -416,6 +416,6 @@
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
-  <script src="/static/app.js?v=11"></script>
+  <script src="/static/app.js?v=13"></script>
 </body>
 </html>
