@@ -678,6 +678,106 @@ class TestUserIsolationAndPbiService(unittest.TestCase):
         self.assertLessEqual(len(fitted), 14000)
         self.assertIn("FactRevenue", fitted)
 
+    def test_filter_active_models_and_automatic_fallback(self) -> None:
+        from unittest.mock import patch
+        from gemini_analyst import _MODEL_COOLDOWN, ask_question, filter_active_models
+
+        _MODEL_COOLDOWN.clear()
+        gemini_filtered = filter_active_models(
+            "gemini",
+            [
+                "gemini-2.5-flash",
+                "gemini-4-neon",
+                "gemini-2.5-flash-image",
+                "gemini-nano-banana-3",
+                "gemini-2.5-flash-lite",
+            ],
+        )
+        self.assertEqual(gemini_filtered, ["gemini-2.5-flash", "gemini-2.5-flash-lite"])
+
+        groq_filtered = filter_active_models(
+            "groq",
+            ["openai/gpt-oss-120b", "whisper-large-v3", "meta-llama/llama-guard-4-12b", "qwen/qwen3.8-27b"],
+        )
+        self.assertEqual(groq_filtered, ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"])
+
+        calls = []
+
+        def fake_generate_plan(**kwargs):
+            calls.append((kwargs["provider"], kwargs["model_name"]))
+            if kwargs["provider"] == "groq" and kwargs["model_name"] == "openai/gpt-oss-120b":
+                raise RuntimeError("HTTP 429: Rate limit reached")
+            if kwargs["provider"] == "groq":
+                raise RuntimeError("HTTP 413: Request too large")
+            from gemini_analyst import QueryPlan
+            return QueryPlan(
+                needs_code=False,
+                python_code="",
+                explanation="Fallback worked via Gemini.",
+                follow_ups=[],
+            )
+
+        with patch("gemini_analyst._generate_plan", side_effect=fake_generate_plan):
+            res = ask_question(
+                api_key="gsk_test",
+                model_name="openai/gpt-oss-120b",
+                question="What tables exist?",
+                schema_prompt="Table Sales",
+                tables={"Sales": pd.DataFrame({"A": [1]})},
+                history=[],
+                schema_only_privacy=True,
+                provider="groq",
+                fallback_providers={
+                    "groq": ("gsk_test", ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]),
+                    "gemini": ("AIza_backup", ["gemini-2.5-flash"]),
+                },
+            )
+        _MODEL_COOLDOWN.clear()
+        self.assertEqual(res.answer_text, "Fallback worked via Gemini.")
+        self.assertEqual(res.used_provider, "gemini")
+        self.assertEqual(res.used_model, "gemini-2.5-flash")
+        self.assertIn("Auto-switched", res.fallback_note)
+        self.assertGreaterEqual(len(calls), 3)
+
+    def test_output_instructions_included_in_planner_and_summary(self) -> None:
+        import os
+        from unittest.mock import patch
+        from gemini_analyst import _build_planner_system_prompt, _generate_summary
+
+        with patch.dict(os.environ, {"CUSTOM_INSTRUCTIONS": "Use INR currency."}, clear=False):
+            planner_prompt = _build_planner_system_prompt(
+                "Table Sales",
+                glossary="Keep answers to 3 bullets.",
+                include_json_schema=True,
+                planner_mode="dax",
+            )
+            self.assertIn("Write in plain, natural human language.", planner_prompt)
+            self.assertIn("Avoid buzzwords, corporate jargon, filler phrases, and em dashes.", planner_prompt)
+            self.assertIn("Start with the direct answer in the first sentence.", planner_prompt)
+            self.assertIn("Keep the written answer brief when a table or chart already shows the details.", planner_prompt)
+            self.assertIn("Use INR currency.", planner_prompt)
+            self.assertIn("Keep answers to 3 bullets.", planner_prompt)
+
+            captured = {}
+
+            def fake_compat(**kwargs):
+                captured.update(kwargs)
+                return "Clean summary."
+
+            with patch("gemini_analyst._call_openai_compat", side_effect=fake_compat):
+                out = _generate_summary(
+                    provider="groq",
+                    api_key="gsk_test",
+                    model_name="openai/gpt-oss-120b",
+                    question="Total sales?",
+                    result_data=pd.DataFrame({"Sales": [100]}),
+                    glossary="Keep answers to 3 bullets.",
+                )
+            self.assertEqual(out, "Clean summary.")
+            self.assertIn("Write in plain, natural human language.", captured["system_prompt"])
+            self.assertIn("Use INR currency.", captured["user_prompt"])
+            self.assertIn("Keep answers to 3 bullets.", captured["user_prompt"])
+
 
 if __name__ == "__main__":
     unittest.main()
