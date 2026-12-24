@@ -232,6 +232,7 @@ def _parse_tmsl_model_json(model_json: Dict[str, Any]) -> Tuple[pd.DataFrame, pd
                     "ColumnName": c_name,
                     "PandasDataType": dtype,
                     "IsHidden": bool(col.get("isHidden", False)),
+                    "DisplayFolder": str(col.get("displayFolder", "") or "").strip(),
                 }
             )
             if col.get("type") == "calculated" and col.get("expression"):
@@ -258,6 +259,7 @@ def _parse_tmsl_model_json(model_json: Dict[str, Any]) -> Tuple[pd.DataFrame, pd
                     "TableName": t_name,
                     "Name": m_name,
                     "Expression": str(expr).strip(),
+                    "DisplayFolder": str(m.get("displayFolder", "") or "").strip(),
                 }
             )
 
@@ -391,6 +393,7 @@ def _fetch_schema_via_admin_scanner(
                     "ColumnName": c_name,
                     "PandasDataType": str(col.get("dataType", "string")),
                     "IsHidden": bool(col.get("isHidden", False)),
+                    "DisplayFolder": str(col.get("displayFolder", "") or "").strip(),
                 }
             )
             if col.get("columnType") == "Calculated" and col.get("expression"):
@@ -411,6 +414,7 @@ def _fetch_schema_via_admin_scanner(
                     "TableName": t_name,
                     "Name": m_name,
                     "Expression": str(m.get("expression", "")).strip(),
+                    "DisplayFolder": str(m.get("displayFolder", "") or "").strip(),
                 }
             )
 
@@ -477,7 +481,8 @@ def build_dax_schema_prompt(
 
     lines: List[str] = ["### TABLES, COLUMNS & MEASURES (Power BI Semantic Model)"]
     for table_name in table_names:
-        col_parts: List[str] = []
+        col_groups: Dict[str, List[str]] = {}
+        col_total = 0
         if not schema_df.empty and "TableName" in schema_df.columns:
             t_cols = schema_df[schema_df["TableName"] == table_name]
             visible_cols = [
@@ -485,35 +490,40 @@ def build_dax_schema_prompt(
                 if not bool(row.get("IsHidden")) or (table_name, str(row.get("ColumnName", ""))) in rel_cols
             ]
             chosen_cols = visible_cols if visible_cols else [row for _, row in t_cols.iterrows()]
+            col_total = len(chosen_cols)
             for row in chosen_cols[:80]:
                 col_name = str(row.get("ColumnName", "")).strip()
                 dtype = _short_dtype(row.get("PandasDataType", "str"))
-                col_parts.append(f"{col_name}({dtype})")
-            if len(chosen_cols) > 80:
-                col_parts.append(f"...+{len(chosen_cols) - 80} more")
+                folder = str(row.get("DisplayFolder", "") or "").strip()
+                col_groups.setdefault(folder, []).append(f"{col_name}({dtype})")
 
-        meas_parts: List[str] = []
+        meas_groups: Dict[str, List[str]] = {}
         if not measures_df.empty and "TableName" in measures_df.columns:
             t_meas = measures_df[measures_df["TableName"] == table_name]
             for _, row in t_meas.iterrows():
                 m_name = str(row.get("Name", "")).strip()
                 if not m_name:
                     continue
+                folder = str(row.get("DisplayFolder", "") or "").strip()
                 if include_short_expr:
                     expr = " ".join(str(row.get("Expression", "")).split())
                     if expr and len(expr) <= 70:
-                        meas_parts.append(f"[{m_name}]={expr}")
+                        meas_groups.setdefault(folder, []).append(f"[{m_name}]={expr}")
                         continue
-                meas_parts.append(f"[{m_name}]")
+                meas_groups.setdefault(folder, []).append(f"[{m_name}]")
 
-        if not col_parts and not meas_parts:
+        if not col_groups and not meas_groups:
             continue
 
         lines.append(f"\nTable '{table_name}':")
-        if col_parts:
-            lines.append(f"  Cols: {', '.join(col_parts)}")
-        if meas_parts:
-            lines.append(f"  Measures: {', '.join(meas_parts)}")
+        for folder, items in col_groups.items():
+            prefix = f"  Cols [Folder: {folder}]: " if folder else "  Cols: "
+            lines.append(prefix + ", ".join(items))
+        if col_total > 80:
+            lines.append(f"  ...+{col_total - 80} more columns")
+        for folder, items in meas_groups.items():
+            prefix = f"  Measures [Folder: {folder}]: " if folder else "  Measures: "
+            lines.append(prefix + ", ".join(items))
 
     if not relationships_df.empty:
         rel_lines: List[str] = []

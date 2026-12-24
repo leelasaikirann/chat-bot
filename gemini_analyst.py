@@ -343,7 +343,7 @@ Respond ONLY with a valid JSON object matching these keys:
 3. For a single scalar KPI or measure answer, wrap it in `EVALUATE ROW("Result", [MeasureName])` or `EVALUATE ROW("Total", SUM('Table'[Column]))`.
 4. For grouped breakdowns, prefer `SUMMARIZECOLUMNS('Table'[GroupCol], "MetricName", [Measure])` and add `ORDER BY` or `TOPN(...)` when asked for top/bottom or trends.
 5. NEVER use `INFO.*`, `INFO.VIEW.*`, `$SYSTEM`, or DMV functions because the executeQueries REST API blocks them.
-6. If the question is purely about model metadata (for example, listing tables, columns, or DAX measure formulas), set `needs_code=false`, leave `python_code=""`, and answer directly from the schema above in `explanation`.
+6. If the question is purely about model metadata (for example, listing tables, columns, display folders, or DAX measures), set `needs_code=false`, leave `python_code=""`, and answer directly from the schema above in `explanation`.
 7. Whenever the DAX query will return 2 or more rows with at least one numeric column, populate `chart` with the best matching `chart_type`, `x_col`, `y_col`, and `title` using the clean output column names (for example `"Region"`, `"Total Revenue"` without table prefixes).
 8. Always suggest 2 or 3 short, specific follow-up questions in `follow_ups` using only real tables/columns/measures from the schema above (never include raw data values).
 {json_block}"""
