@@ -638,6 +638,42 @@ class TestUserIsolationAndPbiService(unittest.TestCase):
         self.assertIn("EVALUATE", res.python_code)
         self.assertEqual(res.chart.chart_type, "bar")
 
+    def test_large_dax_schema_fits_groq_token_budget(self) -> None:
+        from gemini_analyst import _fit_schema_prompt
+        from pbi_service import build_dax_schema_prompt
+
+        tables = [f"DimTable_{i}" for i in range(60)] + ["FactRevenue"]
+        schema_rows = []
+        measure_rows = []
+        for t in tables:
+            for c in range(25):
+                schema_rows.append(
+                    {"TableName": t, "ColumnName": f"Col_{c}", "PandasDataType": "string", "IsHidden": False}
+                )
+            schema_rows.append(
+                {"TableName": t, "ColumnName": "HiddenKey", "PandasDataType": "int64", "IsHidden": True}
+            )
+        for m in range(50):
+            measure_rows.append(
+                {
+                    "TableName": "FactRevenue",
+                    "Name": f"Revenue Metric {m}",
+                    "Expression": "CALCULATE(SUM(FactRevenue[Col_0]), ALL(DimTable_1)) " * 8,
+                }
+            )
+
+        prompt = build_dax_schema_prompt(
+            table_names=tables,
+            schema_df=pd.DataFrame(schema_rows),
+            relationships_df=pd.DataFrame(),
+            measures_df=pd.DataFrame(measure_rows),
+            calc_columns_df=pd.DataFrame(),
+        )
+        self.assertNotIn("HiddenKey", prompt)
+        fitted = _fit_schema_prompt(prompt, "What is Revenue Metric 1 by Col_0 in FactRevenue?", max_chars=14000)
+        self.assertLessEqual(len(fitted), 14000)
+        self.assertIn("FactRevenue", fitted)
+
 
 if __name__ == "__main__":
     unittest.main()
