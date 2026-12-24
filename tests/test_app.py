@@ -573,7 +573,7 @@ class TestUserIsolationAndPbiService(unittest.TestCase):
                             {"name": "Amount", "dataType": "double"},
                         ],
                         "measures": [
-                            {"name": "Total Sales", "expression": "SUM(Sales[Amount])"},
+                            {"name": "Total Sales", "expression": "SUM(Sales[Amount])", "displayFolder": "Material Health"},
                         ],
                     },
                     {
@@ -589,6 +589,10 @@ class TestUserIsolationAndPbiService(unittest.TestCase):
         self.assertEqual(table_names, ["Sales"])
         self.assertEqual(len(schema_df), 2)
         self.assertEqual(measures_df.iloc[0]["Name"], "Total Sales")
+        self.assertEqual(measures_df.iloc[0]["DisplayFolder"], "Material Health")
+        from pbi_service import build_dax_schema_prompt
+        dax_prompt = build_dax_schema_prompt(table_names, schema_df, rel_df, measures_df, calc_df)
+        self.assertIn("Measures [Folder: Material Health]:", dax_prompt)
 
         fake_dax_resp = MagicMock(
             ok=True,
