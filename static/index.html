@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;700&family=Space+Mono:wght@400;700&family=Syne:wght@700;800&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=10" />
+  <link rel="stylesheet" href="/static/styles.css?v=11" />
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -23,7 +23,7 @@
         </div>
         <div>
           <h1>Power BI Chatbot</h1>
-          <p class="subtitle">Local files, zero database</p>
+          <p class="subtitle">Semantic models &amp; .pbix</p>
         </div>
       </div>
 
@@ -59,39 +59,86 @@
             </svg>
           </button>
           <span id="header-file-pill" class="pill pill-muted">No model loaded</span>
-          <span id="header-privacy-pill" class="pill pill-safe">Schema-only</span>
+          <span id="header-privacy-pill" class="pill pill-safe" data-tip="Only schema goes to AI; queries run on your data">Private Mode</span>
         </div>
         <div class="topbar-actions">
-          <button id="open-pins-btn" type="button" class="btn btn-secondary btn-sm">Pins (0)</button>
-          <button id="export-chat-btn" type="button" class="btn btn-secondary btn-sm" title="Export current chat as an HTML report">Export</button>
-          <button id="topbar-settings-btn" type="button" class="btn btn-secondary btn-sm">Settings</button>
-          <button id="theme-toggle-btn" type="button" class="icon-btn" title="Switch light/dark theme" aria-label="Toggle theme">
+          <button
+            id="open-pins-btn"
+            type="button"
+            class="icon-btn icon-btn-badge"
+            data-tip="Pinned insights (0)"
+            title="Pinned insights (0)"
+            aria-label="Pinned insights"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="12" y1="17" x2="12" y2="22"></line>
+              <path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"></path>
+            </svg>
+            <span id="pins-count-badge" class="icon-count-badge">0</span>
+          </button>
+          <button
+            id="export-chat-btn"
+            type="button"
+            class="icon-btn"
+            data-tip="Export HTML report"
+            title="Export chat as an HTML report"
+            aria-label="Export chat as an HTML report"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="7 10 12 15 17 10"></polyline>
+              <line x1="12" y1="15" x2="12" y2="3"></line>
+            </svg>
+          </button>
+          <button
+            id="theme-toggle-btn"
+            type="button"
+            class="icon-btn"
+            data-tip="Switch theme"
+            title="Switch light/dark theme"
+            aria-label="Toggle theme"
+          >
             <span id="theme-icon">☾</span>
           </button>
-          <button id="clear-chat-btn" type="button" class="btn btn-secondary btn-sm">Clear Chat</button>
-          <span id="header-user-pill" class="pill pill-muted hidden"></span>
-          <button id="logout-btn" type="button" class="btn btn-secondary btn-sm hidden">Logout</button>
-          <button id="stop-server-btn" type="button" class="btn btn-danger-outline btn-sm">Stop App</button>
+          <div id="user-menu-wrap" class="menu-wrap">
+            <button
+              id="user-menu-btn"
+              type="button"
+              class="btn btn-secondary btn-sm menu-trigger-btn"
+              aria-haspopup="true"
+              aria-expanded="false"
+            >
+              <span id="user-menu-label">Menu</span>
+              <span class="menu-caret">▾</span>
+            </button>
+            <div id="user-menu-dropdown" class="menu-dropdown hidden" role="menu">
+              <button id="clear-chat-btn" type="button" class="menu-item" role="menuitem">Clear Chat</button>
+              <button id="logout-btn" type="button" class="menu-item hidden" role="menuitem">Logout</button>
+              <button id="stop-server-btn" type="button" class="menu-item menu-item-danger" role="menuitem">Stop App</button>
+            </div>
+          </div>
         </div>
       </header>
 
       <div id="chat-feed" class="chat-feed">
         <div id="empty-state" class="empty-state">
           <div class="empty-emblem">✦</div>
-          <h2>Ask questions about your Power BI file</h2>
+          <h2>Ask questions about your Power BI model</h2>
           <p id="empty-state-subtitle">
-            Your <code>.pbix</code> model is queried locally on your machine using <code>pbixray</code> and Pandas.
-            Open Settings to connect your API key and load a file.
+            Connect a Power BI Service semantic model or load a <code>.pbix</code> file in Settings to begin.
           </p>
           <div id="empty-setup-actions" class="empty-setup-actions">
             <button id="empty-open-settings-btn" type="button" class="btn btn-primary">Open Settings</button>
           </div>
           <div id="starter-prompts" class="starter-prompts hidden">
-            <button type="button" class="chip" data-prompt="What tables, columns, and DAX measures are in this file?">
-              What tables and measures are in this file?
+            <button type="button" class="chip" data-prompt="What tables, columns, and display folders are in this model?">
+              List tables &amp; display folders
             </button>
-            <button type="button" class="chip" data-prompt="Show row counts for every table in the model.">
-              Show row counts for every table
+            <button type="button" class="chip" data-prompt="List the key DAX measures and formulas in this model.">
+              List key DAX measures
+            </button>
+            <button type="button" class="chip" data-prompt="Show the top 10 values for a main numeric metric by category.">
+              Top 10 breakdown by metric
             </button>
             <button type="button" class="chip" data-prompt="Give a quick summary of the main numeric metrics.">
               Summarize main numeric metrics
@@ -105,7 +152,10 @@
           <textarea
             id="question-input"
             rows="1"
-            placeholder="Load a .pbix file to ask a question..."
+            placeholder="Open Settings to connect Power BI or load a .pbix file..."
+            data-gramm="false"
+            data-gramm_editor="false"
+            data-enable-grammarly="false"
             disabled
           ></textarea>
           <div class="composer-footer">
@@ -195,8 +245,8 @@
             <label class="radio-card">
               <input type="radio" name="privacy_mode" value="schema_only" checked />
               <div>
-                <div class="radio-title">Schema-only</div>
-                <div class="radio-desc">Numbers stay on your PC</div>
+                <div class="radio-title">Private mode (Schema-only to AI)</div>
+                <div class="radio-desc">Queries still return real numbers, without sending raw data rows to AI</div>
               </div>
             </label>
             <label class="radio-card">
@@ -366,6 +416,6 @@
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
-  <script src="/static/app.js?v=10"></script>
+  <script src="/static/app.js?v=11"></script>
 </body>
 </html>

@@ -8,7 +8,6 @@ const els = {
   sidebarStatusDot: document.getElementById("sidebar-status-dot"),
   sidebarStatusText: document.getElementById("sidebar-status-text"),
   openSettingsBtn: document.getElementById("open-settings-btn"),
-  topbarSettingsBtn: document.getElementById("topbar-settings-btn"),
   emptyOpenSettingsBtn: document.getElementById("empty-open-settings-btn"),
   emptySetupActions: document.getElementById("empty-setup-actions"),
   emptyStateSubtitle: document.getElementById("empty-state-subtitle"),
@@ -30,7 +29,11 @@ const els = {
   keyFeedback: document.getElementById("key-feedback"),
   pathTabBtn: document.querySelector('.tab-btn[data-tab="path"]'),
   pbiTabBtn: document.querySelector('.tab-btn[data-tab="pbi"]'),
-  headerUserPill: document.getElementById("header-user-pill"),
+  userMenuWrap: document.getElementById("user-menu-wrap"),
+  userMenuBtn: document.getElementById("user-menu-btn"),
+  userMenuLabel: document.getElementById("user-menu-label"),
+  userMenuDropdown: document.getElementById("user-menu-dropdown"),
+  pinsCountBadge: document.getElementById("pins-count-badge"),
   logoutBtn: document.getElementById("logout-btn"),
   loginModal: document.getElementById("login-modal"),
   loginForm: document.getElementById("login-form"),
@@ -135,8 +138,14 @@ function savePinnedItems() {
 }
 
 function updatePinsButton() {
+  const count = appState.pinnedItems.length;
+  if (els.pinsCountBadge) {
+    els.pinsCountBadge.textContent = String(count);
+  }
   if (els.openPinsBtn) {
-    els.openPinsBtn.textContent = `Pins (${appState.pinnedItems.length})`;
+    const tip = `Pinned insights (${count})`;
+    els.openPinsBtn.title = tip;
+    els.openPinsBtn.setAttribute("data-tip", tip);
   }
 }
 
@@ -267,11 +276,17 @@ function populateModels(models, selected) {
 
 function updatePrivacyHeader(mode) {
   if (mode === "schema_only") {
-    els.headerPrivacyPill.textContent = "Schema-only";
+    els.headerPrivacyPill.textContent = "Private Mode";
     els.headerPrivacyPill.className = "pill pill-safe";
+    const tip = "Only schema goes to AI; queries run on your data";
+    els.headerPrivacyPill.title = tip;
+    els.headerPrivacyPill.setAttribute("data-tip", tip);
   } else {
-    els.headerPrivacyPill.textContent = "Full summary";
+    els.headerPrivacyPill.textContent = "Full Summary";
     els.headerPrivacyPill.className = "pill pill-full";
+    const tip = "Top query rows are sent to AI for summary";
+    els.headerPrivacyPill.title = tip;
+    els.headerPrivacyPill.setAttribute("data-tip", tip);
   }
 }
 
@@ -298,25 +313,22 @@ function updateSidebarStatus() {
   }
   if (els.sidebarStatusText) {
     if (appState.loadedModel) {
-      els.sidebarStatusText.textContent = `${pLabel} · ${appState.loadedModel.file_name}`;
+      els.sidebarStatusText.textContent = `Ready · ${pLabel}`;
+      els.sidebarStatusText.title = `${pLabel} · ${appState.loadedModel.file_name}`;
     } else if (appState.hasApiKey) {
-      els.sidebarStatusText.textContent = `${pLabel} · No model loaded`;
+      els.sidebarStatusText.textContent = `${pLabel} · No model`;
+      els.sidebarStatusText.title = "";
     } else {
       els.sidebarStatusText.textContent = "Setup needed";
+      els.sidebarStatusText.title = "";
     }
   }
 }
 
 function setHeaderUser(username) {
   appState.username = username || "";
-  if (els.headerUserPill) {
-    if (username) {
-      els.headerUserPill.textContent = `@${username}`;
-      els.headerUserPill.classList.remove("hidden");
-    } else {
-      els.headerUserPill.textContent = "";
-      els.headerUserPill.classList.add("hidden");
-    }
+  if (els.userMenuLabel) {
+    els.userMenuLabel.textContent = username ? `@${username}` : "Menu";
   }
 }
 
@@ -784,6 +796,18 @@ function renderResultBlock(result, msgIndex, defaultView = "numbers") {
   return frag;
 }
 
+function formatRelativeTime(isoStr) {
+  if (!isoStr) return "";
+  const ms = Date.now() - new Date(isoStr).getTime();
+  if (Number.isNaN(ms) || ms < 45000) return "Just now";
+  const mins = Math.floor(ms / 60000);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ago`;
+}
+
 function renderChatHistory(chats, activeChatId) {
   appState.activeChatId = activeChatId || "";
   els.chatHistoryList.innerHTML = "";
@@ -798,12 +822,15 @@ function renderChatHistory(chats, activeChatId) {
 
     const main = document.createElement("div");
     main.className = "history-item-main";
-    const meta = chat.pbix_file
-      ? `${chat.pbix_file} · ${Math.floor((chat.message_count || 0) / 2)} msgs`
-      : `${Math.floor((chat.message_count || 0) / 2)} msgs`;
+    const turns = Math.floor((chat.message_count || 0) / 2);
+    const timeLabel = formatRelativeTime(chat.updated_at);
+    const rightMeta = timeLabel ? `${turns}q · ${timeLabel}` : `${turns} msgs`;
+    const leftMeta = chat.pbix_file || "Chat";
     main.innerHTML = `<div class="history-item-title" title="${escapeHtml(chat.title)}">${escapeHtml(
       chat.title
-    )}</div><div class="history-item-meta">${escapeHtml(meta)}</div>`;
+    )}</div><div class="history-item-meta"><span class="history-meta-model" title="${escapeHtml(
+      leftMeta
+    )}">${escapeHtml(leftMeta)}</span><span class="history-meta-time">${escapeHtml(rightMeta)}</span></div>`;
 
     main.addEventListener("click", async () => {
       if (appState.busy || chat.id === appState.activeChatId) return;
@@ -1481,9 +1508,32 @@ els.loginForm?.addEventListener("submit", async (e) => {
 });
 
 els.logoutBtn?.addEventListener("click", async () => {
+  closeUserMenu();
   await apiJson("/api/auth/logout", { method: "POST" }).catch(() => {});
   resetWorkspaceToBlank();
   showLoginModal();
+});
+
+function closeUserMenu() {
+  els.userMenuDropdown?.classList.add("hidden");
+  els.userMenuBtn?.setAttribute("aria-expanded", "false");
+}
+
+els.userMenuBtn?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const isOpen = !els.userMenuDropdown?.classList.contains("hidden");
+  if (isOpen) {
+    closeUserMenu();
+  } else {
+    els.userMenuDropdown?.classList.remove("hidden");
+    els.userMenuBtn?.setAttribute("aria-expanded", "true");
+  }
+});
+
+document.addEventListener("click", (e) => {
+  if (els.userMenuWrap && !els.userMenuWrap.contains(e.target)) {
+    closeUserMenu();
+  }
 });
 
 els.newChatBtn?.addEventListener("click", async () => {
@@ -1496,7 +1546,6 @@ els.newChatBtn?.addEventListener("click", async () => {
 });
 
 els.openSettingsBtn?.addEventListener("click", openSettingsModal);
-els.topbarSettingsBtn?.addEventListener("click", openSettingsModal);
 els.emptyOpenSettingsBtn?.addEventListener("click", openSettingsModal);
 els.closeSettingsBtn?.addEventListener("click", closeSettingsModal);
 els.doneSettingsBtn?.addEventListener("click", closeSettingsModal);
@@ -1505,6 +1554,7 @@ els.settingsModal?.addEventListener("click", (e) => {
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
+    closeUserMenu();
     if (els.settingsModal && !els.settingsModal.classList.contains("hidden")) closeSettingsModal();
     if (els.pinsModal && !els.pinsModal.classList.contains("hidden")) closePinsModal();
   }
@@ -1867,6 +1917,7 @@ function resetChatView() {
 }
 
 els.clearChatBtn.addEventListener("click", async () => {
+  closeUserMenu();
   const res = await apiJson("/api/chat/clear", { method: "POST" }).catch(() => null);
   resetChatView();
   if (res?.chats) {
@@ -1875,6 +1926,7 @@ els.clearChatBtn.addEventListener("click", async () => {
 });
 
 els.stopServerBtn.addEventListener("click", async () => {
+  closeUserMenu();
   await apiJson("/api/shutdown", { method: "POST" }).catch(() => {});
   document.body.innerHTML =
     '<div style="display:flex;align-items:center;justify-content:center;height:100vh;font-family:Inter,sans-serif;background:var(--bg);color:var(--text);">' +
