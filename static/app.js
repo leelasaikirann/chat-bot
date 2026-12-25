@@ -1269,12 +1269,13 @@ function renderDictionaryJobBlock(jobId) {
         const s = st.summary || {};
         const dur = s.duration_label || formatElapsed((Date.now() - startedMs) / 1000);
         statusLine.textContent = `Ready: ${st.filename || "Data Dictionary"} (${dur})`;
+        const lhInfo = s.lakehouse_path ? `\nSaved to Fabric: ${s.lakehouse_path}` : "";
         logEl.textContent =
           `Time: ${dur} | ` +
           `Tables: ${s.tables ?? 0} | ` +
           `Columns: ${s.columns ?? 0} (AI: ${s.columns_ai ?? 0}, Cached: ${s.columns_reused ?? 0}) | ` +
           `Measures: ${s.measures ?? 0} (AI: ${s.measures_ai ?? 0}, Cached: ${s.measures_reused ?? 0}) | ` +
-          `Relationships: ${s.relationships ?? 0}`;
+          `Relationships: ${s.relationships ?? 0}${lhInfo}`;
         downloadLink.href = st.download_url;
         downloadLink.setAttribute("download", st.filename || "Data_Dictionary.xlsx");
         downloadLink.textContent = `Download ${st.filename || "Data_Dictionary.xlsx"}`;

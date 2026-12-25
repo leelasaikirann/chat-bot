@@ -944,6 +944,106 @@ class TestUserIsolationAndPbiService(unittest.TestCase):
                 state.api_keys = prev_keys
                 state.prefs.provider = prev_provider
 
+    def test_onelake_lakehouse_cache_load_and_versioned_upload(self) -> None:
+        from unittest.mock import patch
+        from data_dictionary import generate_data_dictionary, get_versioned_output_info
+        from pbi_service import PbiConfig
+        from pbix_loader import LoadedModel
+
+        prev_f, out_f, ver = get_versioned_output_info(
+            "EV",
+            "Inventory_Insight",
+            ["Data_Dictionary_EV_Inventory_Insight_2026-12-25_v1.xlsx"],
+            generated_date="2026-12-25",
+        )
+        self.assertEqual(prev_f, "Data_Dictionary_EV_Inventory_Insight_2026-12-25_v1.xlsx")
+        self.assertEqual(out_f, "Data_Dictionary_EV_Inventory_Insight_2026-12-25_v2.xlsx")
+        self.assertEqual(ver, "v2")
+
+        loaded = LoadedModel(
+            file_name="Inventory Insight",
+            tables={"Inventory": pd.DataFrame()},
+            schema_df=pd.DataFrame(
+                [
+                    {
+                        "TableName": "Inventory",
+                        "ColumnName": "Stock",
+                        "Source Column": "STOCK_QTY",
+                        "PandasDataType": "int64",
+                        "IsHidden": False,
+                    }
+                ]
+            ),
+            relationships_df=pd.DataFrame(),
+            measures_df=pd.DataFrame(
+                [
+                    {
+                        "TableName": "00 Measures",
+                        "Name": "Total Stock",
+                        "Expression": "SUM(Inventory[Stock])",
+                        "IsHidden": False,
+                    }
+                ]
+            ),
+            calc_columns_df=pd.DataFrame(),
+            schema_prompt="Table Inventory",
+            source_type="pbi_service",
+            workspace_id="ws-guid-1",
+            workspace_name="EV",
+            dataset_id="ds-guid-1",
+            pbi_config=PbiConfig(tenant_id="t", client_id="c", client_secret="s"),
+            table_names=["Inventory", "00 Measures"],
+        )
+
+        lakehouse_files = {}
+
+        def fake_list(_cfg, _ws, _lh):
+            return list(lakehouse_files.keys())
+
+        def fake_download(_cfg, _ws, _lh, fname):
+            return lakehouse_files[fname]
+
+        def fake_upload(_cfg, _ws, _lh, fname, data):
+            lakehouse_files[fname] = data
+
+        with (
+            patch("data_dictionary.resolve_lakehouse_id", return_value="lh-guid-1"),
+            patch("data_dictionary.list_lakehouse_files", side_effect=fake_list),
+            patch("data_dictionary.download_lakehouse_file", side_effect=fake_download),
+            patch("data_dictionary.upload_lakehouse_file", side_effect=fake_upload),
+            patch(
+                "data_dictionary.call_llm_with_auto_split",
+                side_effect=lambda items, *_: {i["name"]: f"Cached AI desc for {i['name']}." for i in items},
+            ) as mock_llm,
+        ):
+            # Run 1: empty Lakehouse -> generates v1 and saves to OneLake
+            fname1, _, stats1 = generate_data_dictionary(
+                model=loaded,
+                primary_provider="groq",
+                primary_key="gsk_test",
+                primary_model="openai/gpt-oss-120b",
+                cache_store={},
+            )
+            self.assertTrue(fname1.endswith("_v1.xlsx"))
+            self.assertEqual(stats1["lakehouse_path"], f"Documentation_Lakehouse/Files/{fname1}")
+            self.assertEqual(mock_llm.call_count, 2)
+
+            # Run 2: fresh empty in-memory cache_store (simulating restart/logout) -> reads v1 from OneLake, 0 AI calls!
+            fname2, _, stats2 = generate_data_dictionary(
+                model=loaded,
+                primary_provider="groq",
+                primary_key="gsk_test",
+                primary_model="openai/gpt-oss-120b",
+                cache_store={},
+            )
+            self.assertTrue(fname2.endswith("_v2.xlsx"))
+            self.assertEqual(stats2["lakehouse_path"], f"Documentation_Lakehouse/Files/{fname2}")
+            self.assertEqual(mock_llm.call_count, 2)
+            self.assertEqual(stats2["columns_reused"], 1)
+            self.assertEqual(stats2["measures_reused"], 1)
+            self.assertEqual(stats2["columns_ai"], 0)
+            self.assertEqual(stats2["measures_ai"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

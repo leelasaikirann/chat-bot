@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
+import os
 import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -21,6 +22,12 @@ from gemini_analyst import (
     _classify_llm_error,
     mark_model_cooldown,
 )
+from pbi_service import (
+    download_lakehouse_file,
+    list_lakehouse_files,
+    resolve_lakehouse_id,
+    upload_lakehouse_file,
+)
 from pbix_loader import LoadedModel, is_auto_date_table
 
 # ==============================================================================
@@ -29,6 +36,7 @@ from pbix_loader import LoadedModel, is_auto_date_table
 AI_BATCH_SIZE = 6
 MAX_BATCH_INPUT_TOKENS = 2500
 USE_NATIVE_MODEL_DESCRIPTIONS = False
+DEFAULT_LAKEHOUSE_NAME = "Documentation_Lakehouse"
 
 # Empty list [] = include ALL remaining tables (excluding the selected Measure Table)
 TARGET_COLUMN_TABLE: List[str] = []
@@ -507,6 +515,136 @@ def _render_xlsx_bytes(
     return buf.getvalue()
 
 
+def get_versioned_output_info(
+    clean_ws_name: str,
+    clean_model_name: str,
+    existing_filenames: List[str],
+    generated_date: Optional[str] = None,
+) -> Tuple[Optional[str], str, str]:
+    """Resolve latest previous Excel file and next versioned filename matching notebook rules."""
+    gen_date = generated_date or datetime.now(IST_TIMEZONE).strftime("%Y-%m-%d")
+    prefix = f"Data_Dictionary_{clean_ws_name}_{clean_model_name}"
+
+    pattern_dated_ver = re.compile(rf"^{re.escape(prefix)}_(\d{{4}}-\d{{2}}-\d{{2}})_v(\d+)\.xlsx$", re.IGNORECASE)
+    pattern_dated_only = re.compile(rf"^{re.escape(prefix)}_(\d{{4}}-\d{{2}}-\d{{2}})\.xlsx$", re.IGNORECASE)
+    pattern_legacy_ws = re.compile(rf"^{re.escape(prefix)}_v(\d+)\.xlsx$", re.IGNORECASE)
+    pattern_legacy_model = re.compile(rf"^Data_Dictionary_{re.escape(clean_model_name)}_v(\d+)\.xlsx$", re.IGNORECASE)
+
+    dated_files: List[Tuple[str, int, str]] = []
+    legacy_files: List[Tuple[int, str]] = []
+    today_max_ver = 0
+
+    for fname in existing_filenames:
+        m_dv = pattern_dated_ver.match(fname)
+        if m_dv:
+            f_date, f_ver = m_dv.group(1), int(m_dv.group(2))
+            dated_files.append((f_date, f_ver, fname))
+            if f_date == gen_date and f_ver > today_max_ver:
+                today_max_ver = f_ver
+            continue
+
+        m_d = pattern_dated_only.match(fname)
+        if m_d:
+            dated_files.append((m_d.group(1), 0, fname))
+            continue
+
+        m_leg = pattern_legacy_ws.match(fname) or pattern_legacy_model.match(fname)
+        if m_leg:
+            legacy_files.append((int(m_leg.group(1)), fname))
+
+    latest_prev_file: Optional[str] = None
+    if dated_files:
+        dated_files.sort(key=lambda x: (x[0], x[1]))
+        latest_prev_file = dated_files[-1][2]
+    elif legacy_files:
+        legacy_files.sort(key=lambda x: x[0])
+        latest_prev_file = legacy_files[-1][1]
+
+    next_ver = today_max_ver + 1
+    version_tag = f"v{next_ver}"
+    output_filename = f"{prefix}_{gen_date}_{version_tag}.xlsx"
+    return latest_prev_file, output_filename, version_tag
+
+
+def load_previous_caches_from_xlsx_bytes(
+    xlsx_bytes: bytes,
+) -> Tuple[Dict[Tuple[str, str], str], Dict[Tuple[str, str, str, str], str]]:
+    """Load cached Measure & Column descriptions from an earlier Data Dictionary workbook."""
+    measure_cache: Dict[Tuple[str, str], str] = {}
+    column_cache: Dict[Tuple[str, str, str, str], str] = {}
+    if not xlsx_bytes:
+        return measure_cache, column_cache
+
+    excel_buf = io.BytesIO(xlsx_bytes)
+    prev_summary: Dict[str, str] = {}
+    try:
+        prev_summary_df = pd.read_excel(excel_buf, sheet_name="Model Summary")
+        if not prev_summary_df.empty and "Metric" in prev_summary_df.columns and "Value" in prev_summary_df.columns:
+            prev_summary = {
+                str(r["Metric"]).strip(): "" if pd.isna(r["Value"]) else str(r["Value"]).strip()
+                for _, r in prev_summary_df.iterrows()
+            }
+    except Exception:
+        pass
+
+    native_changed = prev_summary.get("Use Native Model Descriptions", "") != str(USE_NATIVE_MODEL_DESCRIPTIONS)
+
+    if not native_changed and prev_summary.get("Measure Prompt Hash", "") == MEASURE_PROMPT_HASH:
+        try:
+            excel_buf.seek(0)
+            prev_measures_df = pd.read_excel(excel_buf, sheet_name="Measures")
+            desc_col = (
+                "Final Description"
+                if "Final Description" in prev_measures_df.columns
+                else ("Description" if "Description" in prev_measures_df.columns else None)
+            )
+            if not prev_measures_df.empty and "Name" in prev_measures_df.columns and desc_col is not None:
+                for _, row in prev_measures_df.iterrows():
+                    m_name = str(row.get("Name", "")).strip()
+                    m_expr = _normalize_formula(row.get("Expression", ""))
+                    m_desc = row.get(desc_col, "")
+                    if not _is_blank(m_desc):
+                        m_desc_str = str(m_desc).strip()
+                        if m_desc_str != "Description not available":
+                            measure_cache[(m_name, m_expr)] = m_desc_str
+        except Exception:
+            pass
+
+    if not native_changed and prev_summary.get("Column Prompt Hash", "") == COLUMN_PROMPT_HASH:
+        try:
+            excel_buf.seek(0)
+            prev_columns_df = pd.read_excel(excel_buf, sheet_name="Columns")
+            if (
+                not prev_columns_df.empty
+                and "Table" in prev_columns_df.columns
+                and "Name" in prev_columns_df.columns
+                and "Description" in prev_columns_df.columns
+            ):
+                src_col_name = (
+                    "Source Column"
+                    if "Source Column" in prev_columns_df.columns
+                    else ("SourceColumn" if "SourceColumn" in prev_columns_df.columns else None)
+                )
+                for _, row in prev_columns_df.iterrows():
+                    c_table = str(row.get("Table", "")).strip()
+                    c_name = str(row.get("Name", "")).strip()
+                    c_source = (
+                        ""
+                        if (src_col_name is None or _is_blank(row.get(src_col_name)))
+                        else str(row.get(src_col_name)).strip()
+                    )
+                    c_expr = _normalize_formula(row.get("Expression", ""))
+                    c_desc = row.get("Description", "")
+                    if not _is_blank(c_desc):
+                        c_desc_str = str(c_desc).strip()
+                        if c_desc_str != "Description not available":
+                            column_cache[(c_table, c_name, c_source, c_expr)] = c_desc_str
+        except Exception:
+            pass
+
+    return measure_cache, column_cache
+
+
 def generate_data_dictionary(
     *,
     model: LoadedModel,
@@ -566,6 +704,40 @@ def generate_data_dictionary(
     model_cache_key = f"{model.workspace_id}:{model.dataset_id}:{model_name}"
 
     cached_measure_descriptions, cached_column_descriptions = _load_session_cache(cache_store, model_cache_key)
+
+    lakehouse_name = os.getenv("FABRIC_LAKEHOUSE_NAME", DEFAULT_LAKEHOUSE_NAME).strip() or DEFAULT_LAKEHOUSE_NAME
+    lakehouse_id: Optional[str] = None
+    output_filename = f"Data_Dictionary_{clean_ws}_{clean_model}_{generated_date}_v1.xlsx"
+    version_tag = "v1"
+    lakehouse_path = ""
+
+    if model.source_type == "pbi_service" and model.pbi_config and model.workspace_id:
+        try:
+            lakehouse_id = resolve_lakehouse_id(model.pbi_config, model.workspace_id, lakehouse_name)
+            if lakehouse_id:
+                existing_files = list_lakehouse_files(model.pbi_config, model.workspace_id, lakehouse_id)
+                latest_prev_file, output_filename, version_tag = get_versioned_output_info(
+                    clean_ws, clean_model, existing_files, generated_date=generated_date
+                )
+                if latest_prev_file:
+                    _log(f"Loading cache from Fabric {lakehouse_name}/Files/{latest_prev_file}...")
+                    prev_bytes = download_lakehouse_file(
+                        model.pbi_config, model.workspace_id, lakehouse_id, latest_prev_file
+                    )
+                    lh_m_cache, lh_c_cache = load_previous_caches_from_xlsx_bytes(prev_bytes)
+                    # Lakehouse cache fills defaults without overwriting fresher in-session cache.
+                    for k, v in lh_m_cache.items():
+                        cached_measure_descriptions.setdefault(k, v)
+                    for k, v in lh_c_cache.items():
+                        cached_column_descriptions.setdefault(k, v)
+                    _log(
+                        f"Loaded Fabric cache ({len(lh_m_cache)} measures, {len(lh_c_cache)} columns) from {latest_prev_file}."
+                    )
+            else:
+                _log(f"Lakehouse '{lakehouse_name}' not found in workspace; using session cache + download.")
+        except Exception as exc:
+            lakehouse_id = None
+            _log(f"OneLake cache skipped ({exc}); using session cache + download.")
 
     excluded_measure_tables_cf = {t.casefold() for t in measure_tables_list}
 
@@ -752,7 +924,6 @@ def generate_data_dictionary(
     measures_export_df = _select_existing_columns(measures_for_export, MEASURE_KEEP_COLS)
     relationships_export_df = _select_existing_columns(relationships_df, RELATIONSHIP_KEEP_COLS)
 
-    output_filename = f"Data_Dictionary_{clean_ws}_{clean_model}_{generated_date}.xlsx"
     active_prov_names = ", ".join(dict.fromkeys(p for p, _, _ in candidates))
     elapsed_s = round(time.monotonic() - started_at, 1)
     if elapsed_s >= 60:
@@ -767,6 +938,7 @@ def generate_data_dictionary(
             {"Metric": "Target Workspace", "Value": ws_name},
             {"Metric": "Semantic Model Name", "Value": model_name},
             {"Metric": "Output Filename", "Value": output_filename},
+            {"Metric": "Dictionary Version", "Value": version_tag},
             {"Metric": "Generated On (IST)", "Value": datetime.now(IST_TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")},
             {"Metric": "Generation Time", "Value": duration_label},
             {"Metric": "Active AI Providers", "Value": active_prov_names},
@@ -801,8 +973,24 @@ def generate_data_dictionary(
         relationships_export_df=relationships_export_df,
     )
 
+    if lakehouse_id and model.pbi_config and model.workspace_id:
+        try:
+            _log(f"Saving to Fabric {lakehouse_name}/Files/{output_filename}...")
+            upload_lakehouse_file(
+                model.pbi_config,
+                model.workspace_id,
+                lakehouse_id,
+                output_filename,
+                xlsx_bytes,
+            )
+            lakehouse_path = f"{lakehouse_name}/Files/{output_filename}"
+        except Exception as exc:
+            _log(f"OneLake upload skipped ({exc}); Excel is still ready for browser download.")
+
     stats = {
         "output_filename": output_filename,
+        "version": version_tag,
+        "lakehouse_path": lakehouse_path,
         "measure_table": measure_table_label,
         "duration_seconds": elapsed_s,
         "duration_label": duration_label,

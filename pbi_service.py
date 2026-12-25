@@ -10,6 +10,7 @@ import re
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 import pandas as pd
 import requests
@@ -18,8 +19,10 @@ from pbix_loader import AUTO_DATE_PREFIXES, is_auto_date_table
 
 POWERBI_API_BASE = "https://api.powerbi.com/v1.0/myorg"
 FABRIC_API_BASE = "https://api.fabric.microsoft.com/v1"
+ONELAKE_DFS_BASE = "https://onelake.dfs.fabric.microsoft.com"
 POWERBI_SCOPE = "https://analysis.windows.net/powerbi/api/.default"
 FABRIC_SCOPE = "https://api.fabric.microsoft.com/.default"
+ONELAKE_SCOPE = "https://storage.azure.com/.default"
 
 _TOKEN_CACHE: Dict[Tuple[str, str, str, str], Tuple[str, float]] = {}
 _TOKEN_LOCK = threading.Lock()
@@ -748,3 +751,120 @@ def execute_dax_query(
     if len(raw_df) == 1 and len(raw_df.columns) == 1:
         return raw_df.iloc[0, 0]
     return raw_df
+
+
+def resolve_lakehouse_id(
+    config: PbiConfig,
+    workspace_id: str,
+    lakehouse_name: str = "Documentation_Lakehouse",
+) -> Optional[str]:
+    """Return the Fabric Lakehouse GUID matching `lakehouse_name` in `workspace_id`, or None."""
+    token = get_access_token(config, FABRIC_SCOPE)
+    url = f"{FABRIC_API_BASE}/workspaces/{workspace_id}/lakehouses"
+    resp = requests.get(url, headers=_headers(token), timeout=25)
+    if not resp.ok:
+        raise RuntimeError(f"Could not list Lakehouses: {_extract_error(resp)}")
+    target = lakehouse_name.strip().casefold()
+    for item in resp.json().get("value", []):
+        if str(item.get("displayName", "")).strip().casefold() == target:
+            return str(item.get("id", "")).strip() or None
+    return None
+
+
+def list_lakehouse_files(
+    config: PbiConfig,
+    workspace_id: str,
+    lakehouse_id: str,
+    subdir: str = "Files",
+) -> List[str]:
+    """List bare filenames inside a Lakehouse directory via OneLake ADLS Gen2 REST API."""
+    token = get_access_token(config, ONELAKE_SCOPE)
+    directory = f"{lakehouse_id}/{subdir.strip('/')}"
+    url = (
+        f"{ONELAKE_DFS_BASE}/{workspace_id}"
+        f"?resource=filesystem&recursive=false&directory={quote(directory, safe='/')}"
+    )
+    resp = requests.get(
+        url,
+        headers={"Authorization": f"Bearer {token}", "x-ms-version": "2021-06-08"},
+        timeout=25,
+    )
+    if resp.status_code == 404:
+        return []
+    if not resp.ok:
+        raise RuntimeError(f"OneLake list failed: {_extract_error(resp)}")
+
+    names: List[str] = []
+    prefix = f"{directory}/".casefold()
+    for entry in resp.json().get("paths", []):
+        if str(entry.get("isDirectory", "")).lower() == "true":
+            continue
+        raw_name = str(entry.get("name", "")).strip()
+        if raw_name.casefold().startswith(prefix):
+            names.append(raw_name[len(prefix) :])
+        elif "/" in raw_name:
+            names.append(raw_name.rsplit("/", 1)[-1])
+        elif raw_name:
+            names.append(raw_name)
+    return names
+
+
+def download_lakehouse_file(
+    config: PbiConfig,
+    workspace_id: str,
+    lakehouse_id: str,
+    filename: str,
+    subdir: str = "Files",
+) -> bytes:
+    """Download raw file bytes from a Fabric Lakehouse directory via OneLake."""
+    token = get_access_token(config, ONELAKE_SCOPE)
+    clean_subdir = subdir.strip("/")
+    url = f"{ONELAKE_DFS_BASE}/{workspace_id}/{lakehouse_id}/{clean_subdir}/{quote(filename)}"
+    resp = requests.get(
+        url,
+        headers={"Authorization": f"Bearer {token}", "x-ms-version": "2021-06-08"},
+        timeout=45,
+    )
+    if not resp.ok:
+        raise RuntimeError(f"OneLake download failed: {_extract_error(resp)}")
+    return resp.content
+
+
+def upload_lakehouse_file(
+    config: PbiConfig,
+    workspace_id: str,
+    lakehouse_id: str,
+    filename: str,
+    data: bytes,
+    subdir: str = "Files",
+) -> None:
+    """Upload bytes to a Fabric Lakehouse file using ADLS Gen2 Create -> Append -> Flush."""
+    token = get_access_token(config, ONELAKE_SCOPE)
+    clean_subdir = subdir.strip("/")
+    base_url = f"{ONELAKE_DFS_BASE}/{workspace_id}/{lakehouse_id}/{clean_subdir}/{quote(filename)}"
+    auth_headers = {"Authorization": f"Bearer {token}", "x-ms-version": "2021-06-08"}
+
+    create_resp = requests.put(
+        f"{base_url}?resource=file",
+        headers={**auth_headers, "Content-Length": "0"},
+        timeout=30,
+    )
+    if not create_resp.ok:
+        raise RuntimeError(f"OneLake file create failed: {_extract_error(create_resp)}")
+
+    append_resp = requests.patch(
+        f"{base_url}?action=append&position=0",
+        headers={**auth_headers, "Content-Type": "application/octet-stream"},
+        data=data,
+        timeout=60,
+    )
+    if not append_resp.ok:
+        raise RuntimeError(f"OneLake file append failed: {_extract_error(append_resp)}")
+
+    flush_resp = requests.patch(
+        f"{base_url}?action=flush&position={len(data)}",
+        headers={**auth_headers, "Content-Length": "0"},
+        timeout=30,
+    )
+    if not flush_resp.ok:
+        raise RuntimeError(f"OneLake file flush failed: {_extract_error(flush_resp)}")
