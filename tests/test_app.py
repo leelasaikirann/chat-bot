@@ -778,6 +778,170 @@ class TestUserIsolationAndPbiService(unittest.TestCase):
             self.assertIn("Use INR currency.", captured["user_prompt"])
             self.assertIn("Keep answers to 3 bullets.", captured["user_prompt"])
 
+    def test_data_dictionary_generation_source_mapping_and_cache(self) -> None:
+        import io
+        from unittest.mock import patch
+        from openpyxl import load_workbook
+        from data_dictionary import generate_data_dictionary
+        from pbi_service import _parse_tmsl_model_json, extract_tables_meta_from_tmsl
+        from pbix_loader import LoadedModel
+
+        model_json = {
+            "model": {
+                "tables": [
+                    {
+                        "name": "00 Measures",
+                        "columns": [{"name": "Dummy", "dataType": "int64", "isHidden": True}],
+                        "measures": [
+                            {
+                                "name": "Total Qty",
+                                "expression": "SUM(Inventory[Qty On Hand])",
+                                "displayFolder": "KPIs",
+                                "isHidden": False,
+                            }
+                        ],
+                    },
+                    {
+                        "name": "Inventory",
+                        "partitions": [
+                            {
+                                "mode": "import",
+                                "source": {
+                                    "expression": (
+                                        'let Source = Sql.Database("srv", "db"), '
+                                        'Tbl = Source{[Schema="dbo",Item="FACT_INVENTORY"]}[Data], '
+                                        'R1 = Table.RenameColumns(Tbl, {{"QTY_ON_HAND", "Qty Temp"}}), '
+                                        'R2 = Table.RenameColumns(R1, {{"Qty Temp", "Qty On Hand"}}) '
+                                        "in R2"
+                                    )
+                                },
+                            }
+                        ],
+                        "columns": [
+                            {"name": "Qty On Hand", "sourceColumn": "Qty On Hand", "dataType": "int64"},
+                            {"name": "InternalKey", "sourceColumn": "INT_KEY", "dataType": "int64", "isHidden": True},
+                        ],
+                    },
+                ],
+                "relationships": [],
+            }
+        }
+        schema_df, rel_df, measures_df, calc_df, table_names = _parse_tmsl_model_json(model_json)
+        tables_meta_df = extract_tables_meta_from_tmsl(model_json)
+
+        inv_col = schema_df[schema_df["ColumnName"] == "Qty On Hand"].iloc[0]
+        self.assertEqual(inv_col["Source Table"], "FACT_INVENTORY")
+        self.assertEqual(inv_col["Source Column"], "QTY_ON_HAND")
+
+        loaded = LoadedModel(
+            file_name="Inventory Insight",
+            tables={t: pd.DataFrame() for t in table_names},
+            schema_df=schema_df,
+            relationships_df=rel_df,
+            measures_df=measures_df,
+            calc_columns_df=calc_df,
+            schema_prompt="Table Inventory",
+            source_type="pbi_service",
+            workspace_id="ws1",
+            workspace_name="EV",
+            dataset_id="ds1",
+            table_names=table_names,
+            tables_meta_df=tables_meta_df,
+        )
+
+        cache_store = {}
+
+        def fake_llm_batch(items, prompt_template, candidates):
+            out = {}
+            for item in items:
+                out[item["name"]] = f"Plain description for {item['name']}."
+            return out
+
+        with patch("data_dictionary.call_llm_with_auto_split", side_effect=fake_llm_batch) as mock_llm:
+            fname, xlsx_bytes, stats = generate_data_dictionary(
+                model=loaded,
+                primary_provider="groq",
+                primary_key="gsk_test",
+                primary_model="openai/gpt-oss-120b",
+                cache_store=cache_store,
+            )
+            self.assertEqual(mock_llm.call_count, 2)
+
+            wb = load_workbook(io.BytesIO(xlsx_bytes))
+            self.assertEqual(wb.sheetnames, ["Model Summary", "Tables", "Columns", "Measures", "Relationships"])
+            self.assertEqual(stats["measure_table"], "00 Measures")
+            self.assertEqual(stats["tables"], 1)  # 00 Measures excluded
+            self.assertEqual(stats["columns"], 1)  # Hidden InternalKey excluded
+            self.assertEqual(stats["measures"], 1)
+            self.assertTrue(fname.startswith("Data_Dictionary_EV_Inventory_Insight_"))
+
+            # Re-run with cache: 0 AI calls!
+            _, _, stats2 = generate_data_dictionary(
+                model=loaded,
+                primary_provider="groq",
+                primary_key="gsk_test",
+                primary_model="openai/gpt-oss-120b",
+                cache_store=cache_store,
+            )
+            self.assertEqual(mock_llm.call_count, 2)
+            self.assertEqual(stats2["columns_reused"], 1)
+            self.assertEqual(stats2["measures_reused"], 1)
+            self.assertEqual(stats2["columns_ai"], 0)
+            self.assertEqual(stats2["measures_ai"], 0)
+
+    def test_chat_dictionary_trigger_and_download_endpoints(self) -> None:
+        import os
+        import time
+        from unittest.mock import patch
+        from pbix_loader import LoadedModel
+
+        with patch.dict(os.environ, {"APP_PASSWORD": "", "APP_USERS": "", "CLOUD_MODE": ""}, clear=False):
+            prev_model = state.loaded_model
+            prev_keys = dict(state.api_keys)
+            prev_provider = state.prefs.provider
+            try:
+                state.prefs.provider = "groq"
+                state.api_keys["groq"] = "gsk_test"
+                state.loaded_model = LoadedModel(
+                    file_name="demo.pbix",
+                    tables={"Sales": pd.DataFrame({"Amount": [10, 20]})},
+                    schema_df=pd.DataFrame(
+                        [{"TableName": "Sales", "ColumnName": "Amount", "PandasDataType": "int64", "IsHidden": False}]
+                    ),
+                    relationships_df=pd.DataFrame(),
+                    measures_df=pd.DataFrame(
+                        [{"TableName": "Sales", "Name": "Total", "Expression": "SUM(Sales[Amount])", "IsHidden": False}]
+                    ),
+                    calc_columns_df=pd.DataFrame(),
+                    schema_prompt="Table Sales",
+                )
+
+                client = TestClient(app)
+                with patch(
+                    "data_dictionary.call_llm_with_auto_split",
+                    side_effect=lambda items, *_: {i["name"]: f"Desc for {i['name']}" for i in items},
+                ):
+                    r = client.post("/api/chat", json={"question": "generate data dictionary"})
+                    self.assertEqual(r.status_code, 200)
+                    job_id = r.json()["dictionary_job_id"]
+                    self.assertTrue(job_id)
+
+                    st = {}
+                    for _ in range(25):
+                        st = client.get(f"/api/dictionary/status/{job_id}").json()
+                        if st["status"] in {"done", "error"}:
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(st["status"], "done")
+                    dl = client.get(st["download_url"])
+                    self.assertEqual(dl.status_code, 200)
+                    self.assertIn("spreadsheetml.sheet", dl.headers["content-type"])
+                    self.assertGreater(len(dl.content), 1000)
+            finally:
+                state.loaded_model = prev_model
+                state.api_keys = prev_keys
+                state.prefs.provider = prev_provider
+
 
 if __name__ == "__main__":
     unittest.main()
