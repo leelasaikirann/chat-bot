@@ -396,6 +396,7 @@ class PbiConnectRequest(BaseModel):
 class DictionaryStartRequest(BaseModel):
     measure_table: Optional[str] = None
     display_folders: Optional[List[str]] = None
+    tables: Optional[List[str]] = None
 
 
 class ChatRequest(BaseModel):
@@ -1042,12 +1043,13 @@ def chat(req: ChatRequest, request: Request, response: Response) -> Dict[str, An
         raise HTTPException(status_code=400, detail="Please connect a Power BI model or load a .pbix file first.")
 
     if _is_data_dictionary_request(question):
-        measure_table_ov, folders_ov = _parse_dictionary_scope(question, loaded)
-        scope_note = (
-            f" (Display Folder: {', '.join(folders_ov)})"
-            if folders_ov
-            else ""
-        )
+        measure_table_ov, folders_ov, tables_ov = _parse_dictionary_scope(question, loaded)
+        scope_parts: List[str] = []
+        if tables_ov:
+            scope_parts.append(f"Tables: {', '.join(tables_ov)}")
+        if folders_ov:
+            scope_parts.append(f"Display Folder: {', '.join(folders_ov)}")
+        scope_note = f" ({'; '.join(scope_parts)})" if scope_parts else ""
         job_id = _launch_dictionary_job(
             sess=sess,
             loaded=loaded,
@@ -1057,6 +1059,7 @@ def chat(req: ChatRequest, request: Request, response: Response) -> Dict[str, An
             fallback_providers=fallback_providers,
             measure_table_override=measure_table_ov,
             display_folders_override=folders_ov,
+            tables_override=tables_ov,
         )
         payload = {
             "answer_text": f"Generating AI Data Dictionary for **{loaded.file_name}**{scope_note}.",
@@ -1181,17 +1184,18 @@ def _is_data_dictionary_request(question: str) -> bool:
 
 def _parse_dictionary_scope(
     question: str,
-    loaded: Optional[LoadedModel],
-) -> Tuple[Optional[str], Optional[List[str]]]:
-    """Extract optional measure table and display folder filters from a chat prompt."""
+    loaded: Optional[LoadedModel] = None,
+) -> Tuple[Optional[str], Optional[List[str]], Optional[List[str]]]:
+    """Extract optional measure table, display folder, and data table filters from a chat prompt."""
     q = question.strip()
     folders_override: Optional[List[str]] = None
     table_override: Optional[str] = None
+    selected_tables_override: Optional[List[str]] = None
 
-    # First check explicit folder mentions:
+    # 1. Explicit display folder mentions:
     # e.g. "for folder Material Health", "for display folders Material Health, Cost", "for Material Health folder"
     m_folders = re.search(
-        r"\b(?:for|in|only)\s+(?:the\s+)?(?:display\s+)?folders?\s+[\"']?(.+?)[\"']?(?=\s+(?:in|from)\s+table\b|\s*[.?!]*$)",
+        r"\b(?:for|in|only)\s+(?:the\s+)?(?:display\s+)?folders?\s+[\"']?(.+?)[\"']?(?=\s+(?:in|from|for)\s+(?:measure\s+)?tables?\b|\s*[.?!]*$)",
         q,
         flags=re.IGNORECASE,
     )
@@ -1226,17 +1230,62 @@ def _parse_dictionary_scope(
         if matched:
             folders_override = matched
 
-    m_table = re.search(
-        r"\b(?:in|from|for)\s+(?:measure\s+)?table\s+[\"']?([A-Za-z0-9 _\-.]+?)[\"']?(?=\s*[.?!]*$|\s+(?:for|with)\b)",
+    # 2. Explicit measure table override (e.g. "in measure table _Measures" or "for folder X in table _Measures")
+    m_measure_tbl = re.search(
+        r"\b(?:in|from)\s+(?:measure\s+)?table\s+[\"']?([A-Za-z0-9 _\-.]+?)[\"']?(?=\s*[.?!]*$|\s+(?:for|with)\b)",
         q,
         flags=re.IGNORECASE,
     )
-    if m_table:
-        tbl = m_table.group(1).strip().strip(".,;:\"'")
+    if not m_measure_tbl:
+        m_measure_tbl = re.search(
+            r"\bfor\s+measure\s+table\s+[\"']?([A-Za-z0-9 _\-.]+?)[\"']?(?=\s*[.?!]*$|\s+(?:for|with)\b)",
+            q,
+            flags=re.IGNORECASE,
+        )
+    if m_measure_tbl:
+        tbl = m_measure_tbl.group(1).strip().strip(".,;:\"'")
         if tbl:
             table_override = tbl
 
-    return table_override, folders_override
+    # 3. Explicit selected table(s) filter (e.g. "for table Fact_Inventory", "for tables Fact_Inventory, Dim_Product")
+    m_tables = re.search(
+        r"\b(?:for|only)\s+(?:the\s+)?tables?\s+[\"']?(.+?)[\"']?(?=\s+(?:in|from|for|with)\s+(?:measure\s+)?(?:table|folder|display\s+folder)\b|\s*[.?!]*$)",
+        q,
+        flags=re.IGNORECASE,
+    )
+    if not m_tables:
+        m_tables = re.search(
+            r"\b(?:for|only)\s+(?:the\s+)?[\"']?([A-Za-z0-9 _\-.,&]+?)[\"']?\s+tables?\b",
+            q,
+            flags=re.IGNORECASE,
+        )
+    if m_tables:
+        raw_t = m_tables.group(1).strip().strip(".,;:\"'")
+        raw_t = re.sub(r"\s+(?:please|only|thanks)$", "", raw_t, flags=re.IGNORECASE).strip()
+        if raw_t and raw_t.lower() not in {"all", "all tables", "measure"}:
+            t_parts = [p.strip().strip("\"'") for p in re.split(r",|\band\b", raw_t) if p.strip()]
+            if t_parts:
+                selected_tables_override = t_parts
+
+    # Also match known model table names directly (excluding measure tables when a measure_table_override was already set).
+    if selected_tables_override is None and loaded is not None:
+        known_tables: List[str] = []
+        if loaded.table_names:
+            known_tables.extend(str(t).strip() for t in loaded.table_names if str(t).strip())
+        elif loaded.tables_meta_df is not None and not loaded.tables_meta_df.empty and "Name" in loaded.tables_meta_df.columns:
+            known_tables.extend(str(t).strip() for t in loaded.tables_meta_df["Name"].dropna().tolist() if str(t).strip())
+        known_tables = sorted(set(known_tables), key=len, reverse=True)
+        q_lower = q.lower()
+        excluded_cf = {table_override.casefold()} if table_override else set()
+        matched_tables = [
+            t for t in known_tables
+            if t.casefold() not in excluded_cf
+            and re.search(rf"(?<!\w){re.escape(t.lower())}(?!\w)", q_lower)
+        ]
+        if matched_tables:
+            selected_tables_override = matched_tables
+
+    return table_override, folders_override, selected_tables_override
 
 
 def _launch_dictionary_job(
@@ -1249,6 +1298,7 @@ def _launch_dictionary_job(
     fallback_providers: Dict[str, Tuple[str, List[str]]],
     measure_table_override: Optional[str] = None,
     display_folders_override: Optional[List[str]] = None,
+    tables_override: Optional[List[str]] = None,
 ) -> str:
     job_id = secrets.token_hex(8)
     job: Dict[str, Any] = {
@@ -1283,6 +1333,7 @@ def _launch_dictionary_job(
                 cache_store=sess.dictionary_cache,
                 measure_table_override=measure_table_override,
                 display_folders_override=display_folders_override,
+                column_tables_override=tables_override,
                 progress_cb=_progress,
             )
             with state.lock:
@@ -1334,6 +1385,7 @@ def start_dictionary(req: DictionaryStartRequest, request: Request, response: Re
         fallback_providers=fallback_providers,
         measure_table_override=req.measure_table,
         display_folders_override=req.display_folders,
+        tables_override=req.tables,
     )
     return {"ok": True, "job_id": job_id}
 

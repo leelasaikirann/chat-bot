@@ -1070,12 +1070,14 @@ class TestUserIsolationAndPbiService(unittest.TestCase):
             schema_prompt="Table Sales",
         )
 
-        tbl_ov, f_ov = _parse_dictionary_scope("Generate data dictionary for folder Material Health", loaded)
+        tbl_ov, f_ov, data_tbls = _parse_dictionary_scope("Generate data dictionary for folder Material Health", loaded)
         self.assertIsNone(tbl_ov)
         self.assertEqual(f_ov, ["Material Health"])
+        self.assertIsNone(data_tbls)
 
-        tbl_ov2, f_ov2 = _parse_dictionary_scope("Create data dictionary for Material Health, Finance folders", loaded)
+        tbl_ov2, f_ov2, data_tbls2 = _parse_dictionary_scope("Create data dictionary for Material Health, Finance folders", loaded)
         self.assertEqual(set(f_ov2 or []), {"Material Health", "Finance"})
+        self.assertIsNone(data_tbls2)
 
         with patch(
             "data_dictionary.call_llm_with_auto_split",
@@ -1092,6 +1094,89 @@ class TestUserIsolationAndPbiService(unittest.TestCase):
             )
         # Includes "Material Health" and subfolder "Material Health\Risk", excludes "Finance".
         self.assertEqual(stats["measures"], 2)
+
+    def test_chat_dictionary_selected_table_filter(self) -> None:
+        from unittest.mock import patch
+        from data_dictionary import generate_data_dictionary
+        from pbix_loader import LoadedModel
+        from server import _parse_dictionary_scope
+
+        loaded = LoadedModel(
+            file_name="Inventory",
+            tables={
+                "Fact_Sales": pd.DataFrame({"Amount": [10]}),
+                "Dim_Product": pd.DataFrame({"ProductKey": [1]}),
+                "Dim_Store": pd.DataFrame({"StoreKey": [2]}),
+            },
+            table_names=["Fact_Sales", "Dim_Product", "Dim_Store", "00 Measures"],
+            tables_meta_df=pd.DataFrame(
+                [
+                    {"Name": "Fact_Sales"},
+                    {"Name": "Dim_Product"},
+                    {"Name": "Dim_Store"},
+                    {"Name": "00 Measures"},
+                ]
+            ),
+            schema_df=pd.DataFrame(
+                [
+                    {"TableName": "Fact_Sales", "ColumnName": "Amount", "PandasDataType": "int64", "IsHidden": False},
+                    {"TableName": "Dim_Product", "ColumnName": "ProductKey", "PandasDataType": "int64", "IsHidden": False},
+                    {"TableName": "Dim_Store", "ColumnName": "StoreKey", "PandasDataType": "int64", "IsHidden": False},
+                ]
+            ),
+            relationships_df=pd.DataFrame(
+                [
+                    {"FromTableName": "Fact_Sales", "FromColumnName": "ProductKey", "ToTableName": "Dim_Product", "ToColumnName": "ProductKey"},
+                    {"FromTableName": "Fact_Sales", "FromColumnName": "StoreKey", "ToTableName": "Dim_Store", "ToColumnName": "StoreKey"},
+                ]
+            ),
+            measures_df=pd.DataFrame(
+                [
+                    {"TableName": "00 Measures", "Name": "Total Sales", "DisplayFolder": "Sales", "Expression": "1", "IsHidden": False},
+                ]
+            ),
+            calc_columns_df=pd.DataFrame(),
+            schema_prompt="Tables Fact_Sales, Dim_Product, Dim_Store",
+        )
+
+        m_tbl, f_ov, t_ov = _parse_dictionary_scope("Generate data dictionary for table Fact_Sales", loaded)
+        self.assertIsNone(m_tbl)
+        self.assertIsNone(f_ov)
+        self.assertEqual(t_ov, ["Fact_Sales"])
+
+        m_tbl2, f_ov2, t_ov2 = _parse_dictionary_scope("Create data dictionary for tables Fact_Sales, Dim_Product", loaded)
+        self.assertIsNone(m_tbl2)
+        self.assertIsNone(f_ov2)
+        self.assertEqual(set(t_ov2 or []), {"Fact_Sales", "Dim_Product"})
+
+        with patch(
+            "data_dictionary.call_llm_with_auto_split",
+            side_effect=lambda items, *_: {i["name"]: f"Desc {i['name']}" for i in items},
+        ):
+            _, _, stats_one = generate_data_dictionary(
+                model=loaded,
+                primary_provider="groq",
+                primary_key="gsk_test",
+                primary_model="openai/gpt-oss-120b",
+                cache_store={},
+                column_tables_override=t_ov,
+            )
+            _, _, stats_two = generate_data_dictionary(
+                model=loaded,
+                primary_provider="groq",
+                primary_key="gsk_test",
+                primary_model="openai/gpt-oss-120b",
+                cache_store={},
+                column_tables_override=t_ov2,
+            )
+
+        self.assertEqual(stats_one["tables"], 1)
+        self.assertEqual(stats_one["columns"], 1)
+        self.assertEqual(stats_one["relationships"], 2)
+
+        self.assertEqual(stats_two["tables"], 2)
+        self.assertEqual(stats_two["columns"], 2)
+        self.assertEqual(stats_two["relationships"], 2)
 
 
 if __name__ == "__main__":

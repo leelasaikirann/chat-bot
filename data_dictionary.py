@@ -655,6 +655,7 @@ def generate_data_dictionary(
     cache_store: Optional[Dict[str, Any]] = None,
     measure_table_override: Optional[str] = None,
     display_folders_override: Optional[List[str]] = None,
+    column_tables_override: Optional[List[str]] = None,
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, bytes, Dict[str, Any]]:
     """Generate a formatted 5-sheet AI Data Dictionary (.xlsx) for the active semantic model."""
@@ -697,7 +698,11 @@ def generate_data_dictionary(
     else:
         measure_tables_list = []
 
-    col_tables_list = _normalize_scope_list(TARGET_COLUMN_TABLE)
+    col_tables_list = (
+        _normalize_scope_list(column_tables_override)
+        if column_tables_override is not None
+        else _normalize_scope_list(TARGET_COLUMN_TABLE)
+    )
 
     col_scope_label = _format_scope_label(col_tables_list)
     measure_table_label = _format_scope_label(measure_tables_list)
@@ -776,6 +781,24 @@ def generate_data_dictionary(
         columns_df = columns_df[
             columns_df["Table"].astype(str).str.strip().str.casefold().isin(allowed_col_tables)
         ].copy()
+
+    if not tables_df.empty and col_tables_list:
+        allowed_col_tables = {t.casefold() for t in col_tables_list}
+        tables_df = tables_df[
+            tables_df["Name"].astype(str).str.strip().str.casefold().isin(allowed_col_tables)
+        ].copy()
+
+    if not relationships_df.empty and col_tables_list:
+        allowed_col_tables = {t.casefold() for t in col_tables_list}
+        from_col = "FromTable" if "FromTable" in relationships_df.columns else ""
+        to_col = "ToTable" if "ToTable" in relationships_df.columns else ""
+        if from_col or to_col:
+            mask = pd.Series(False, index=relationships_df.index)
+            if from_col:
+                mask = mask | relationships_df[from_col].astype(str).str.strip().str.casefold().isin(allowed_col_tables)
+            if to_col:
+                mask = mask | relationships_df[to_col].astype(str).str.strip().str.casefold().isin(allowed_col_tables)
+            relationships_df = relationships_df[mask].copy()
 
     if not columns_df.empty and EXCLUDE_HIDDEN_COLUMNS and "IsHidden" in columns_df.columns:
         columns_df = columns_df[
