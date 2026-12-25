@@ -515,13 +515,13 @@ def _render_xlsx_bytes(
     return buf.getvalue()
 
 
-def get_versioned_output_info(
+def list_versioned_output_files(
     clean_ws_name: str,
     clean_model_name: str,
     existing_filenames: List[str],
     generated_date: Optional[str] = None,
-) -> Tuple[Optional[str], str, str]:
-    """Resolve latest previous Excel file and next versioned filename matching notebook rules."""
+) -> Tuple[List[str], str, str]:
+    """Return matching previous Excel files (newest first) plus next versioned filename."""
     gen_date = generated_date or datetime.now(IST_TIMEZONE).strftime("%Y-%m-%d")
     prefix = f"Data_Dictionary_{clean_ws_name}_{clean_model_name}"
 
@@ -552,18 +552,31 @@ def get_versioned_output_info(
         if m_leg:
             legacy_files.append((int(m_leg.group(1)), fname))
 
-    latest_prev_file: Optional[str] = None
+    prev_files_newest_first: List[str] = []
     if dated_files:
-        dated_files.sort(key=lambda x: (x[0], x[1]))
-        latest_prev_file = dated_files[-1][2]
-    elif legacy_files:
-        legacy_files.sort(key=lambda x: x[0])
-        latest_prev_file = legacy_files[-1][1]
+        dated_files.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        prev_files_newest_first.extend(f[2] for f in dated_files)
+    if legacy_files:
+        legacy_files.sort(key=lambda x: x[0], reverse=True)
+        prev_files_newest_first.extend(f[1] for f in legacy_files)
 
     next_ver = today_max_ver + 1
     version_tag = f"v{next_ver}"
     output_filename = f"{prefix}_{gen_date}_{version_tag}.xlsx"
-    return latest_prev_file, output_filename, version_tag
+    return prev_files_newest_first, output_filename, version_tag
+
+
+def get_versioned_output_info(
+    clean_ws_name: str,
+    clean_model_name: str,
+    existing_filenames: List[str],
+    generated_date: Optional[str] = None,
+) -> Tuple[Optional[str], str, str]:
+    """Resolve latest previous Excel file and next versioned filename matching notebook rules."""
+    prev_files, output_filename, version_tag = list_versioned_output_files(
+        clean_ws_name, clean_model_name, existing_filenames, generated_date=generated_date
+    )
+    return (prev_files[0] if prev_files else None), output_filename, version_tag
 
 
 def load_previous_caches_from_xlsx_bytes(
@@ -738,22 +751,31 @@ def generate_data_dictionary(
                 doc_ws_id, resolved_ws_name, lakehouse_id = loc
                 doc_ws_name = resolved_ws_name or ws_name
                 existing_files = list_lakehouse_files(model.pbi_config, doc_ws_id, lakehouse_id)
-                latest_prev_file, output_filename, version_tag = get_versioned_output_info(
+                prev_files, output_filename, version_tag = list_versioned_output_files(
                     clean_ws, clean_model, existing_files, generated_date=generated_date
                 )
-                if latest_prev_file:
-                    _log(f"Loading cache from Fabric {doc_ws_name}/{lakehouse_name}/Files/{latest_prev_file}...")
+                merged_files = 0
+                loaded_m = 0
+                loaded_c = 0
+                for prev_file in prev_files[:10]:
+                    _log(f"Loading cache from Fabric {doc_ws_name}/{lakehouse_name}/Files/{prev_file}...")
                     prev_bytes = download_lakehouse_file(
-                        model.pbi_config, doc_ws_id, lakehouse_id, latest_prev_file
+                        model.pbi_config, doc_ws_id, lakehouse_id, prev_file
                     )
                     lh_m_cache, lh_c_cache = load_previous_caches_from_xlsx_bytes(prev_bytes)
-                    # Lakehouse cache fills defaults without overwriting fresher in-session cache.
+                    # Newest file wins; older partial files fill in items missing from the latest run.
                     for k, v in lh_m_cache.items():
-                        cached_measure_descriptions.setdefault(k, v)
+                        if k not in cached_measure_descriptions:
+                            cached_measure_descriptions[k] = v
+                            loaded_m += 1
                     for k, v in lh_c_cache.items():
-                        cached_column_descriptions.setdefault(k, v)
+                        if k not in cached_column_descriptions:
+                            cached_column_descriptions[k] = v
+                            loaded_c += 1
+                    merged_files += 1
+                if merged_files:
                     _log(
-                        f"Loaded Fabric cache ({len(lh_m_cache)} measures, {len(lh_c_cache)} columns) from {latest_prev_file}."
+                        f"Loaded Fabric cache ({loaded_m} measures, {loaded_c} columns) across {merged_files} previous file(s)."
                     )
             else:
                 _log(

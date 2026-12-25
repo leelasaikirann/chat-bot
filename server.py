@@ -1182,6 +1182,55 @@ def _is_data_dictionary_request(question: str) -> bool:
     return bool(re.match(r"^data\s+dictionary\b", q))
 
 
+def _split_scope_items(raw: str) -> List[str]:
+    """Split comma/and/& separated scope items and strip filler words."""
+    cleaned = raw.strip().strip(".,;:\"'")
+    cleaned = re.sub(r"\s+(?:please|only|just|thanks|thank you)$", "", cleaned, flags=re.IGNORECASE).strip()
+    parts = [p.strip().strip("\"'") for p in re.split(r",|;|\band\b|&|\+", cleaned, flags=re.IGNORECASE) if p.strip()]
+    out: List[str] = []
+    for p in parts:
+        p = re.sub(r"^(?:the|only|just|my)\s+", "", p, flags=re.IGNORECASE).strip()
+        p = re.sub(r"^(?:display\s+)?folders?\s+", "", p, flags=re.IGNORECASE).strip()
+        p = re.sub(r"^(?:measure\s+)?tables?\s+", "", p, flags=re.IGNORECASE).strip()
+        if p:
+            out.append(p)
+    return out
+
+
+def _resolve_scope_names(raw_items: List[str], known_names: List[str]) -> List[str]:
+    """Resolve exact or unambiguous partial user terms against real model names."""
+    if not raw_items:
+        return []
+    if not known_names:
+        return list(dict.fromkeys(raw_items))
+
+    known_by_cf = {k.casefold(): k for k in known_names}
+    resolved: List[str] = []
+    for item in raw_items:
+        item_cf = item.casefold()
+        if item_cf in known_by_cf:
+            resolved.append(known_by_cf[item_cf])
+            continue
+
+        # Whole-word match inside known names (e.g. "balance" -> "04 Inventory Balance", "batch" -> "05 Batch").
+        token_matches = [
+            k for k in known_names
+            if re.search(rf"(?<!\w){re.escape(item_cf)}(?!\w)", k.casefold())
+        ]
+        if token_matches:
+            resolved.extend(token_matches)
+            continue
+
+        # Fallback substring match (e.g. "invbal" or unspaced partial).
+        sub_matches = [k for k in known_names if item_cf in k.casefold()]
+        if sub_matches:
+            resolved.extend(sub_matches)
+        else:
+            resolved.append(item)
+
+    return list(dict.fromkeys(resolved))
+
+
 def _parse_dictionary_scope(
     question: str,
     loaded: Optional[LoadedModel] = None,
@@ -1192,30 +1241,8 @@ def _parse_dictionary_scope(
     table_override: Optional[str] = None
     selected_tables_override: Optional[List[str]] = None
 
-    # 1. Explicit display folder mentions:
-    # e.g. "for folder Material Health", "for display folders Material Health, Cost", "for Material Health folder"
-    m_folders = re.search(
-        r"\b(?:for|in|only)\s+(?:the\s+)?(?:display\s+)?folders?\s+[\"']?(.+?)[\"']?(?=\s+(?:in|from|for)\s+(?:measure\s+)?tables?\b|\s*[.?!]*$)",
-        q,
-        flags=re.IGNORECASE,
-    )
-    if not m_folders:
-        m_folders = re.search(
-            r"\b(?:for|only)\s+(?:the\s+)?[\"']?([A-Za-z0-9 _\-\\/&]+?)[\"']?\s+(?:display\s+)?folder\b",
-            q,
-            flags=re.IGNORECASE,
-        )
-
-    if m_folders:
-        raw = m_folders.group(1).strip().strip(".,;:\"'")
-        raw = re.sub(r"\s+(?:please|only|thanks)$", "", raw, flags=re.IGNORECASE).strip()
-        if raw and raw.lower() not in {"all", "all folders"}:
-            parts = [p.strip().strip("\"'") for p in re.split(r",|\band\b", raw) if p.strip()]
-            if parts:
-                folders_override = parts
-
-    # Also match against known DisplayFolder names in the loaded model if user wrote e.g. "for Material Health"
-    if folders_override is None and loaded is not None and not loaded.measures_df.empty and "DisplayFolder" in loaded.measures_df.columns:
+    known_folders: List[str] = []
+    if loaded is not None and not loaded.measures_df.empty and "DisplayFolder" in loaded.measures_df.columns:
         known_folders = sorted(
             {
                 str(f).strip()
@@ -1225,6 +1252,36 @@ def _parse_dictionary_scope(
             key=len,
             reverse=True,
         )
+
+    known_tables: List[str] = []
+    if loaded is not None:
+        if loaded.table_names:
+            known_tables.extend(str(t).strip() for t in loaded.table_names if str(t).strip())
+        elif loaded.tables_meta_df is not None and not loaded.tables_meta_df.empty and "Name" in loaded.tables_meta_df.columns:
+            known_tables.extend(str(t).strip() for t in loaded.tables_meta_df["Name"].dropna().tolist() if str(t).strip())
+        known_tables = sorted(set(known_tables), key=len, reverse=True)
+
+    # 1. Explicit display folder mentions:
+    # e.g. "for folder Material Health", "for display folders Material Health, Cost", "for Material Health folder"
+    m_folders = re.search(
+        r"\b(?:for|in|only)\s+(?:the\s+)?(?:display\s+)?folders?\s+[\"']?(.+?)[\"']?(?=\s+(?:in|from|for)\s+(?:measure\s+)?tables?\b|\s*[.?!]*$)",
+        q,
+        flags=re.IGNORECASE,
+    )
+    if not m_folders:
+        m_folders = re.search(
+            r"\b(?:for|only)\s+(?:the\s+)?[\"']?([A-Za-z0-9 _\-\\/&]+?)[\"']?\s+(?:display\s+)?folders?\b",
+            q,
+            flags=re.IGNORECASE,
+        )
+
+    if m_folders:
+        parts = _split_scope_items(m_folders.group(1))
+        if parts and not all(p.lower() in {"all", "all folders"} for p in parts):
+            folders_override = _resolve_scope_names(parts, known_folders) if known_folders else parts
+
+    # Also match against known DisplayFolder names in the loaded model if user wrote e.g. "for Material Health"
+    if folders_override is None and known_folders:
         q_lower = q.lower()
         matched = [f for f in known_folders if re.search(rf"(?<!\w){re.escape(f.lower())}(?!\w)", q_lower)]
         if matched:
@@ -1245,36 +1302,55 @@ def _parse_dictionary_scope(
     if m_measure_tbl:
         tbl = m_measure_tbl.group(1).strip().strip(".,;:\"'")
         if tbl:
-            table_override = tbl
+            resolved_mt = _resolve_scope_names([tbl], known_tables) if known_tables else [tbl]
+            table_override = resolved_mt[0] if resolved_mt else tbl
 
-    # 3. Explicit selected table(s) filter (e.g. "for table Fact_Inventory", "for tables Fact_Inventory, Dim_Product")
+    # 3. Explicit selected table(s) filter (e.g. "for table Fact_Inventory", "for tables Balance, Batch", "for table A and table B")
     m_tables = re.search(
-        r"\b(?:for|only)\s+(?:the\s+)?tables?\s+[\"']?(.+?)[\"']?(?=\s+(?:in|from|for|with)\s+(?:measure\s+)?(?:table|folder|display\s+folder)\b|\s*[.?!]*$)",
+        r"\b(?:for|only)\s+(?:the\s+)?tables?\s+[\"']?(.+?)[\"']?(?=\s+(?:in|from)\s+(?:measure\s+)?table\b|\s+(?:and|with)\s+(?:the\s+)?(?:display\s+)?folders?\b|\s*[.?!]*$)",
         q,
         flags=re.IGNORECASE,
     )
     if not m_tables:
         m_tables = re.search(
-            r"\b(?:for|only)\s+(?:the\s+)?[\"']?([A-Za-z0-9 _\-.,&]+?)[\"']?\s+tables?\b",
+            r"\b(?:for|only)\s+(?:the\s+)?[\"']?([A-Za-z0-9 _\-.,&+]+?)[\"']?\s+tables?\b",
             q,
             flags=re.IGNORECASE,
         )
     if m_tables:
-        raw_t = m_tables.group(1).strip().strip(".,;:\"'")
-        raw_t = re.sub(r"\s+(?:please|only|thanks)$", "", raw_t, flags=re.IGNORECASE).strip()
-        if raw_t and raw_t.lower() not in {"all", "all tables", "measure"}:
-            t_parts = [p.strip().strip("\"'") for p in re.split(r",|\band\b", raw_t) if p.strip()]
-            if t_parts:
-                selected_tables_override = t_parts
+        t_parts = _split_scope_items(m_tables.group(1))
+        if t_parts and not all(p.lower() in {"all", "all tables", "measure"} for p in t_parts):
+            selected_tables_override = _resolve_scope_names(t_parts, known_tables) if known_tables else t_parts
 
-    # Also match known model table names directly (excluding measure tables when a measure_table_override was already set).
-    if selected_tables_override is None and loaded is not None:
-        known_tables: List[str] = []
-        if loaded.table_names:
-            known_tables.extend(str(t).strip() for t in loaded.table_names if str(t).strip())
-        elif loaded.tables_meta_df is not None and not loaded.tables_meta_df.empty and "Name" in loaded.tables_meta_df.columns:
-            known_tables.extend(str(t).strip() for t in loaded.tables_meta_df["Name"].dropna().tolist() if str(t).strip())
-        known_tables = sorted(set(known_tables), key=len, reverse=True)
+    # 4. Free-text parser for partial or full names after "for ..." (e.g. "Generate data dictionary for balance and batch").
+    # Runs before exact full-prompt scanning so an exact match on "Batch" cannot mask a partial match on "balance" -> "04 Inventory Balance".
+    if selected_tables_override is None and folders_override is None and table_override is None and (known_tables or known_folders):
+        m_free = re.search(
+            r"\b(?:for|only|just)\s+(?:the\s+)?[\"']?(.+?)[\"']?\s*$",
+            q,
+            flags=re.IGNORECASE,
+        )
+        if m_free:
+            free_parts = _split_scope_items(m_free.group(1))
+            free_parts = [p for p in free_parts if p.lower() not in {"all", "whole model", "full model", "everything", "model"}]
+            if free_parts:
+                matched_t: List[str] = []
+                matched_f: List[str] = []
+                for p in free_parts:
+                    p_cf = p.casefold()
+                    t_hits = [k for k in known_tables if re.search(rf"(?<!\w){re.escape(p_cf)}(?!\w)", k.casefold())]
+                    f_hits = [k for k in known_folders if re.search(rf"(?<!\w){re.escape(p_cf)}(?!\w)", k.casefold())]
+                    if t_hits:
+                        matched_t.extend(t_hits)
+                    elif f_hits:
+                        matched_f.extend(f_hits)
+                if matched_t:
+                    selected_tables_override = list(dict.fromkeys(matched_t))
+                if matched_f:
+                    folders_override = list(dict.fromkeys(matched_f))
+
+    # 5. Also match exact known table names directly anywhere in the prompt as a fallback.
+    if selected_tables_override is None and known_tables:
         q_lower = q.lower()
         excluded_cf = {table_override.casefold()} if table_override else set()
         if folders_override:

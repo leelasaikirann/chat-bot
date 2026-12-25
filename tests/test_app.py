@@ -1202,6 +1202,116 @@ class TestUserIsolationAndPbiService(unittest.TestCase):
         self.assertEqual(stats_both["columns"], 1)
         self.assertEqual(stats_both["measures"], 1)
 
+    def test_partial_multi_table_scope_and_multi_file_cache_merge(self) -> None:
+        from unittest.mock import patch
+        from data_dictionary import generate_data_dictionary
+        from pbix_loader import LoadedModel
+        from server import _parse_dictionary_scope
+
+        loaded = LoadedModel(
+            file_name="Inventory",
+            source_type="pbi_service",
+            workspace_id="ws-1",
+            workspace_name="EV",
+            dataset_id="ds-1",
+            pbi_config={"tenant_id": "t", "client_id": "c", "client_secret": "s"},
+            tables={
+                "04 Inventory Balance": pd.DataFrame({"BalanceQty": [10]}),
+                "Batch": pd.DataFrame({"BatchCode": ["B1"]}),
+            },
+            table_names=["04 Inventory Balance", "Batch", "00 Measures"],
+            tables_meta_df=pd.DataFrame(
+                [
+                    {"Name": "04 Inventory Balance"},
+                    {"Name": "Batch"},
+                    {"Name": "00 Measures"},
+                ]
+            ),
+            schema_df=pd.DataFrame(
+                [
+                    {"TableName": "04 Inventory Balance", "ColumnName": "BalanceQty", "PandasDataType": "int64", "IsHidden": False},
+                    {"TableName": "Batch", "ColumnName": "BatchCode", "PandasDataType": "str", "IsHidden": False},
+                ]
+            ),
+            relationships_df=pd.DataFrame(),
+            measures_df=pd.DataFrame(
+                [{"TableName": "00 Measures", "Name": "Total Qty", "DisplayFolder": "Qty", "Expression": "1", "IsHidden": False}]
+            ),
+            calc_columns_df=pd.DataFrame(),
+            schema_prompt="Tables 04 Inventory Balance, Batch",
+        )
+
+        # Partial name "balance" + exact name "batch" must resolve BOTH tables!
+        m_tbl, f_ov, t_ov = _parse_dictionary_scope("Generate data dictionary for balance and batch", loaded)
+        self.assertIsNone(m_tbl)
+        self.assertIsNone(f_ov)
+        self.assertEqual(set(t_ov or []), {"04 Inventory Balance", "Batch"})
+
+        # Also check explicit "for table X and table Y".
+        _, _, t_ov_exp = _parse_dictionary_scope("Generate data dictionary for table balance and table batch", loaded)
+        self.assertEqual(set(t_ov_exp or []), {"04 Inventory Balance", "Batch"})
+
+        fake_lh: dict = {}
+
+        def fake_list(_cfg, _ws, _lh):
+            return list(fake_lh.keys())
+
+        def fake_download(_cfg, _ws, _lh, fname):
+            return fake_lh[fname]
+
+        def fake_upload(_cfg, _ws, _lh, fname, data):
+            fake_lh[fname] = data
+
+        with (
+            patch("data_dictionary.resolve_lakehouse_location", return_value=("doc-ws", "DocsWS", "lh-1")),
+            patch("data_dictionary.list_lakehouse_files", side_effect=fake_list),
+            patch("data_dictionary.download_lakehouse_file", side_effect=fake_download),
+            patch("data_dictionary.upload_lakehouse_file", side_effect=fake_upload),
+            patch(
+                "data_dictionary.call_llm_with_auto_split",
+                side_effect=lambda items, *_: {i["name"]: f"AI desc {i['name']}" for i in items},
+            ) as mock_llm,
+        ):
+            # v1: Balance only
+            _, _, s1 = generate_data_dictionary(
+                model=loaded,
+                primary_provider="groq",
+                primary_key="gsk_test",
+                primary_model="openai/gpt-oss-120b",
+                cache_store={},
+                column_tables_override=["04 Inventory Balance"],
+            )
+            self.assertEqual(s1["tables"], 1)
+            self.assertEqual(s1["columns_ai"], 1)
+
+            # v2: Batch only (fresh empty cache_store simulates new session)
+            _, _, s2 = generate_data_dictionary(
+                model=loaded,
+                primary_provider="groq",
+                primary_key="gsk_test",
+                primary_model="openai/gpt-oss-120b",
+                cache_store={},
+                column_tables_override=["Batch"],
+            )
+            self.assertEqual(s2["tables"], 1)
+            self.assertEqual(s2["columns_ai"], 1)
+            self.assertEqual(mock_llm.call_count, 2)
+
+            # v3: BOTH Balance and Batch -> merges v2 AND v1 from OneLake, 0 new AI calls!
+            _, _, s3 = generate_data_dictionary(
+                model=loaded,
+                primary_provider="groq",
+                primary_key="gsk_test",
+                primary_model="openai/gpt-oss-120b",
+                cache_store={},
+                column_tables_override=t_ov,
+            )
+            self.assertEqual(s3["tables"], 2)
+            self.assertEqual(s3["columns"], 2)
+            self.assertEqual(s3["columns_reused"], 2)
+            self.assertEqual(s3["columns_ai"], 0)
+            self.assertEqual(mock_llm.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
