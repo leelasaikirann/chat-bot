@@ -832,6 +832,8 @@ class TestUserIsolationAndPbiService(unittest.TestCase):
         inv_col = schema_df[schema_df["ColumnName"] == "Qty On Hand"].iloc[0]
         self.assertEqual(inv_col["Source Table"], "FACT_INVENTORY")
         self.assertEqual(inv_col["Source Column"], "QTY_ON_HAND")
+        inv_tbl = tables_meta_df[tables_meta_df["Name"] == "Inventory"].iloc[0]
+        self.assertEqual(inv_tbl["Expression"], "")
 
         loaded = LoadedModel(
             file_name="Inventory Insight",
@@ -1007,7 +1009,7 @@ class TestUserIsolationAndPbiService(unittest.TestCase):
             lakehouse_files[fname] = data
 
         with (
-            patch("data_dictionary.resolve_lakehouse_id", return_value="lh-guid-1"),
+            patch("data_dictionary.resolve_lakehouse_location", return_value=("doc-ws-1", "DocsWS", "lh-guid-1")),
             patch("data_dictionary.list_lakehouse_files", side_effect=fake_list),
             patch("data_dictionary.download_lakehouse_file", side_effect=fake_download),
             patch("data_dictionary.upload_lakehouse_file", side_effect=fake_upload),
@@ -1025,7 +1027,7 @@ class TestUserIsolationAndPbiService(unittest.TestCase):
                 cache_store={},
             )
             self.assertTrue(fname1.endswith("_v1.xlsx"))
-            self.assertEqual(stats1["lakehouse_path"], f"Documentation_Lakehouse/Files/{fname1}")
+            self.assertEqual(stats1["lakehouse_path"], f"DocsWS/Documentation_Lakehouse/Files/{fname1}")
             self.assertEqual(mock_llm.call_count, 2)
 
             # Run 2: fresh empty in-memory cache_store (simulating restart/logout) -> reads v1 from OneLake, 0 AI calls!
@@ -1037,12 +1039,59 @@ class TestUserIsolationAndPbiService(unittest.TestCase):
                 cache_store={},
             )
             self.assertTrue(fname2.endswith("_v2.xlsx"))
-            self.assertEqual(stats2["lakehouse_path"], f"Documentation_Lakehouse/Files/{fname2}")
+            self.assertEqual(stats2["lakehouse_path"], f"DocsWS/Documentation_Lakehouse/Files/{fname2}")
             self.assertEqual(mock_llm.call_count, 2)
             self.assertEqual(stats2["columns_reused"], 1)
             self.assertEqual(stats2["measures_reused"], 1)
             self.assertEqual(stats2["columns_ai"], 0)
             self.assertEqual(stats2["measures_ai"], 0)
+
+    def test_chat_dictionary_selected_folder_filter(self) -> None:
+        from unittest.mock import patch
+        from data_dictionary import generate_data_dictionary
+        from pbix_loader import LoadedModel
+        from server import _parse_dictionary_scope
+
+        loaded = LoadedModel(
+            file_name="Inventory",
+            tables={"Sales": pd.DataFrame({"Amount": [10]})},
+            schema_df=pd.DataFrame(
+                [{"TableName": "Sales", "ColumnName": "Amount", "PandasDataType": "int64", "IsHidden": False}]
+            ),
+            relationships_df=pd.DataFrame(),
+            measures_df=pd.DataFrame(
+                [
+                    {"TableName": "00 Measures", "Name": "Critical Count", "DisplayFolder": "Material Health", "Expression": "1", "IsHidden": False},
+                    {"TableName": "00 Measures", "Name": "Sub Health", "DisplayFolder": "Material Health\\Risk", "Expression": "2", "IsHidden": False},
+                    {"TableName": "00 Measures", "Name": "Total Cost", "DisplayFolder": "Finance", "Expression": "3", "IsHidden": False},
+                ]
+            ),
+            calc_columns_df=pd.DataFrame(),
+            schema_prompt="Table Sales",
+        )
+
+        tbl_ov, f_ov = _parse_dictionary_scope("Generate data dictionary for folder Material Health", loaded)
+        self.assertIsNone(tbl_ov)
+        self.assertEqual(f_ov, ["Material Health"])
+
+        tbl_ov2, f_ov2 = _parse_dictionary_scope("Create data dictionary for Material Health, Finance folders", loaded)
+        self.assertEqual(set(f_ov2 or []), {"Material Health", "Finance"})
+
+        with patch(
+            "data_dictionary.call_llm_with_auto_split",
+            side_effect=lambda items, *_: {i["name"]: f"Desc {i['name']}" for i in items},
+        ):
+            _, _, stats = generate_data_dictionary(
+                model=loaded,
+                primary_provider="groq",
+                primary_key="gsk_test",
+                primary_model="openai/gpt-oss-120b",
+                cache_store={},
+                measure_table_override=tbl_ov,
+                display_folders_override=f_ov,
+            )
+        # Includes "Material Health" and subfolder "Material Health\Risk", excludes "Finance".
+        self.assertEqual(stats["measures"], 2)
 
 
 if __name__ == "__main__":

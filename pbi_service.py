@@ -276,6 +276,7 @@ def extract_tables_meta_from_tmsl(model_json: Dict[str, Any]) -> pd.DataFrame:
         partitions = tbl.get("partitions", []) or []
         part = partitions[0] if partitions else {}
         src = part.get("source", {}) or {}
+        src_type = str(src.get("type", "") or "").strip().lower()
         q_def = _join_expr(src.get("expression", ""))
         storage_mode = str(part.get("mode", tbl.get("mode", "")) or "").strip()
         rows.append(
@@ -284,7 +285,8 @@ def extract_tables_meta_from_tmsl(model_json: Dict[str, Any]) -> pd.DataFrame:
                 "Source Table": extract_source_table(q_def, t_name),
                 "StorageMode": storage_mode,
                 "IsHidden": bool(tbl.get("isHidden", False)),
-                "Expression": q_def,
+                # Omit Power Query M partition scripts; only include DAX calculated-table expressions.
+                "Expression": q_def if src_type == "calculated" else "",
             }
         )
     return pd.DataFrame(rows)
@@ -768,6 +770,49 @@ def resolve_lakehouse_id(
     for item in resp.json().get("value", []):
         if str(item.get("displayName", "")).strip().casefold() == target:
             return str(item.get("id", "")).strip() or None
+    return None
+
+
+def resolve_lakehouse_location(
+    config: PbiConfig,
+    preferred_workspace_id: str,
+    lakehouse_name: str = "Documentation_Lakehouse",
+    doc_workspace_hint: str = "",
+) -> Optional[Tuple[str, str, str]]:
+    """Find (workspace_id, workspace_name, lakehouse_id) across preferred or any accessible workspace."""
+    hint = doc_workspace_hint.strip()
+    workspaces: Optional[List[Dict[str, str]]] = None
+
+    if hint:
+        try:
+            workspaces = list_workspaces(config)
+        except Exception:
+            workspaces = []
+        hint_cf = hint.casefold()
+        for ws in workspaces:
+            if ws["id"].casefold() == hint_cf or ws["name"].strip().casefold() == hint_cf:
+                lh_id = resolve_lakehouse_id(config, ws["id"], lakehouse_name)
+                if lh_id:
+                    return ws["id"], ws["name"], lh_id
+                return None
+
+    if preferred_workspace_id:
+        lh_id = resolve_lakehouse_id(config, preferred_workspace_id, lakehouse_name)
+        if lh_id:
+            return preferred_workspace_id, "", lh_id
+
+    if workspaces is None:
+        workspaces = list_workspaces(config)
+
+    for ws in workspaces:
+        if ws["id"] == preferred_workspace_id:
+            continue
+        try:
+            lh_id = resolve_lakehouse_id(config, ws["id"], lakehouse_name)
+        except Exception:
+            lh_id = None
+        if lh_id:
+            return ws["id"], ws["name"], lh_id
     return None
 
 

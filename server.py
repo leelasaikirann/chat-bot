@@ -1042,6 +1042,12 @@ def chat(req: ChatRequest, request: Request, response: Response) -> Dict[str, An
         raise HTTPException(status_code=400, detail="Please connect a Power BI model or load a .pbix file first.")
 
     if _is_data_dictionary_request(question):
+        measure_table_ov, folders_ov = _parse_dictionary_scope(question, loaded)
+        scope_note = (
+            f" (Display Folder: {', '.join(folders_ov)})"
+            if folders_ov
+            else ""
+        )
         job_id = _launch_dictionary_job(
             sess=sess,
             loaded=loaded,
@@ -1049,9 +1055,11 @@ def chat(req: ChatRequest, request: Request, response: Response) -> Dict[str, An
             api_key=api_key,
             model_name=model_name,
             fallback_providers=fallback_providers,
+            measure_table_override=measure_table_ov,
+            display_folders_override=folders_ov,
         )
         payload = {
-            "answer_text": f"Generating AI Data Dictionary for **{loaded.file_name}** using your configured model rules.",
+            "answer_text": f"Generating AI Data Dictionary for **{loaded.file_name}**{scope_note}.",
             "python_code": "",
             "query_language": "python",
             "result": None,
@@ -1169,6 +1177,66 @@ def _is_data_dictionary_request(question: str) -> bool:
     if re.search(r"\b(generate|create|build|export|make|download|run)\b.*\bdata\s+dictionary\b", q):
         return True
     return bool(re.match(r"^data\s+dictionary\b", q))
+
+
+def _parse_dictionary_scope(
+    question: str,
+    loaded: Optional[LoadedModel],
+) -> Tuple[Optional[str], Optional[List[str]]]:
+    """Extract optional measure table and display folder filters from a chat prompt."""
+    q = question.strip()
+    folders_override: Optional[List[str]] = None
+    table_override: Optional[str] = None
+
+    # First check explicit folder mentions:
+    # e.g. "for folder Material Health", "for display folders Material Health, Cost", "for Material Health folder"
+    m_folders = re.search(
+        r"\b(?:for|in|only)\s+(?:the\s+)?(?:display\s+)?folders?\s+[\"']?(.+?)[\"']?(?=\s+(?:in|from)\s+table\b|\s*[.?!]*$)",
+        q,
+        flags=re.IGNORECASE,
+    )
+    if not m_folders:
+        m_folders = re.search(
+            r"\b(?:for|only)\s+(?:the\s+)?[\"']?([A-Za-z0-9 _\-\\/&]+?)[\"']?\s+(?:display\s+)?folder\b",
+            q,
+            flags=re.IGNORECASE,
+        )
+
+    if m_folders:
+        raw = m_folders.group(1).strip().strip(".,;:\"'")
+        raw = re.sub(r"\s+(?:please|only|thanks)$", "", raw, flags=re.IGNORECASE).strip()
+        if raw and raw.lower() not in {"all", "all folders"}:
+            parts = [p.strip().strip("\"'") for p in re.split(r",|\band\b", raw) if p.strip()]
+            if parts:
+                folders_override = parts
+
+    # Also match against known DisplayFolder names in the loaded model if user wrote e.g. "for Material Health"
+    if folders_override is None and loaded is not None and not loaded.measures_df.empty and "DisplayFolder" in loaded.measures_df.columns:
+        known_folders = sorted(
+            {
+                str(f).strip()
+                for f in loaded.measures_df["DisplayFolder"].dropna().tolist()
+                if str(f).strip()
+            },
+            key=len,
+            reverse=True,
+        )
+        q_lower = q.lower()
+        matched = [f for f in known_folders if re.search(rf"(?<!\w){re.escape(f.lower())}(?!\w)", q_lower)]
+        if matched:
+            folders_override = matched
+
+    m_table = re.search(
+        r"\b(?:in|from|for)\s+(?:measure\s+)?table\s+[\"']?([A-Za-z0-9 _\-.]+?)[\"']?(?=\s*[.?!]*$|\s+(?:for|with)\b)",
+        q,
+        flags=re.IGNORECASE,
+    )
+    if m_table:
+        tbl = m_table.group(1).strip().strip(".,;:\"'")
+        if tbl:
+            table_override = tbl
+
+    return table_override, folders_override
 
 
 def _launch_dictionary_job(

@@ -25,7 +25,7 @@ from gemini_analyst import (
 from pbi_service import (
     download_lakehouse_file,
     list_lakehouse_files,
-    resolve_lakehouse_id,
+    resolve_lakehouse_location,
     upload_lakehouse_file,
 )
 from pbix_loader import LoadedModel, is_auto_date_table
@@ -670,7 +670,12 @@ def generate_data_dictionary(
 
     tables_df, columns_df, measures_df, relationships_df = _prepare_model_frames(model)
 
-    # Pick Measure Table: explicit override > TARGET_MEASURE_TABLE > first alphabetical table with measures.
+    # Pick Measure Table: explicit override > TARGET_MEASURE_TABLE > table containing requested folder > first alphabetical table with measures.
+    display_folders_list = (
+        _normalize_scope_list(display_folders_override)
+        if display_folders_override is not None
+        else _normalize_scope_list(TARGET_DISPLAY_FOLDER)
+    )
     selected_measure_table = TARGET_MEASURE_TABLE if measure_table_override is None else measure_table_override
     if selected_measure_table == "__ALL__":
         measure_tables_list: List[str] = []
@@ -681,15 +686,17 @@ def generate_data_dictionary(
             {str(t).strip() for t in measures_df["Table"].dropna() if not _is_blank(t)},
             key=lambda x: x.casefold(),
         )
-        measure_tables_list = [sorted_m_tables[0]] if sorted_m_tables else []
+        chosen_table = sorted_m_tables[0] if sorted_m_tables else ""
+        if display_folders_list and "DisplayFolder" in measures_df.columns:
+            for cand_tbl in sorted_m_tables:
+                tbl_rows = measures_df[measures_df["Table"].astype(str).str.strip() == cand_tbl]
+                if tbl_rows.apply(lambda r: _matches_measure_scope(r, [cand_tbl], display_folders_list), axis=1).any():
+                    chosen_table = cand_tbl
+                    break
+        measure_tables_list = [chosen_table] if chosen_table else []
     else:
         measure_tables_list = []
 
-    display_folders_list = (
-        _normalize_scope_list(display_folders_override)
-        if display_folders_override is not None
-        else _normalize_scope_list(TARGET_DISPLAY_FOLDER)
-    )
     col_tables_list = _normalize_scope_list(TARGET_COLUMN_TABLE)
 
     col_scope_label = _format_scope_label(col_tables_list)
@@ -706,6 +713,9 @@ def generate_data_dictionary(
     cached_measure_descriptions, cached_column_descriptions = _load_session_cache(cache_store, model_cache_key)
 
     lakehouse_name = os.getenv("FABRIC_LAKEHOUSE_NAME", DEFAULT_LAKEHOUSE_NAME).strip() or DEFAULT_LAKEHOUSE_NAME
+    doc_ws_hint = os.getenv("FABRIC_DOC_WORKSPACE", "").strip()
+    doc_ws_id: Optional[str] = None
+    doc_ws_name: str = ""
     lakehouse_id: Optional[str] = None
     output_filename = f"Data_Dictionary_{clean_ws}_{clean_model}_{generated_date}_v1.xlsx"
     version_tag = "v1"
@@ -713,16 +723,23 @@ def generate_data_dictionary(
 
     if model.source_type == "pbi_service" and model.pbi_config and model.workspace_id:
         try:
-            lakehouse_id = resolve_lakehouse_id(model.pbi_config, model.workspace_id, lakehouse_name)
-            if lakehouse_id:
-                existing_files = list_lakehouse_files(model.pbi_config, model.workspace_id, lakehouse_id)
+            loc = resolve_lakehouse_location(
+                model.pbi_config,
+                model.workspace_id,
+                lakehouse_name=lakehouse_name,
+                doc_workspace_hint=doc_ws_hint,
+            )
+            if loc:
+                doc_ws_id, resolved_ws_name, lakehouse_id = loc
+                doc_ws_name = resolved_ws_name or ws_name
+                existing_files = list_lakehouse_files(model.pbi_config, doc_ws_id, lakehouse_id)
                 latest_prev_file, output_filename, version_tag = get_versioned_output_info(
                     clean_ws, clean_model, existing_files, generated_date=generated_date
                 )
                 if latest_prev_file:
-                    _log(f"Loading cache from Fabric {lakehouse_name}/Files/{latest_prev_file}...")
+                    _log(f"Loading cache from Fabric {doc_ws_name}/{lakehouse_name}/Files/{latest_prev_file}...")
                     prev_bytes = download_lakehouse_file(
-                        model.pbi_config, model.workspace_id, lakehouse_id, latest_prev_file
+                        model.pbi_config, doc_ws_id, lakehouse_id, latest_prev_file
                     )
                     lh_m_cache, lh_c_cache = load_previous_caches_from_xlsx_bytes(prev_bytes)
                     # Lakehouse cache fills defaults without overwriting fresher in-session cache.
@@ -734,8 +751,11 @@ def generate_data_dictionary(
                         f"Loaded Fabric cache ({len(lh_m_cache)} measures, {len(lh_c_cache)} columns) from {latest_prev_file}."
                     )
             else:
-                _log(f"Lakehouse '{lakehouse_name}' not found in workspace; using session cache + download.")
+                _log(
+                    f"Lakehouse '{lakehouse_name}' not found in accessible workspaces (add Service Principal to the Lakehouse workspace); using session cache + download."
+                )
         except Exception as exc:
+            doc_ws_id = None
             lakehouse_id = None
             _log(f"OneLake cache skipped ({exc}); using session cache + download.")
 
@@ -973,17 +993,17 @@ def generate_data_dictionary(
         relationships_export_df=relationships_export_df,
     )
 
-    if lakehouse_id and model.pbi_config and model.workspace_id:
+    if lakehouse_id and doc_ws_id and model.pbi_config:
         try:
-            _log(f"Saving to Fabric {lakehouse_name}/Files/{output_filename}...")
+            _log(f"Saving to Fabric {doc_ws_name}/{lakehouse_name}/Files/{output_filename}...")
             upload_lakehouse_file(
                 model.pbi_config,
-                model.workspace_id,
+                doc_ws_id,
                 lakehouse_id,
                 output_filename,
                 xlsx_bytes,
             )
-            lakehouse_path = f"{lakehouse_name}/Files/{output_filename}"
+            lakehouse_path = f"{doc_ws_name}/{lakehouse_name}/Files/{output_filename}"
         except Exception as exc:
             _log(f"OneLake upload skipped ({exc}); Excel is still ready for browser download.")
 
