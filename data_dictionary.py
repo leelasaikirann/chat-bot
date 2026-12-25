@@ -805,7 +805,26 @@ def generate_data_dictionary(
             columns_df["IsHidden"].astype(str).str.strip().str.lower() != "true"
         ].copy()
 
-    if not measures_df.empty:
+    has_table_filter = bool(col_tables_list)
+    has_measure_filter = (
+        display_folders_override is not None
+        or measure_table_override is not None
+    )
+
+    table_only_scope = has_table_filter and not has_measure_filter
+    measure_only_scope = has_measure_filter and not has_table_filter
+
+    if measure_only_scope:
+        tables_df = tables_df.iloc[0:0].copy()
+        columns_df = columns_df.iloc[0:0].copy()
+        relationships_df = relationships_df.iloc[0:0].copy()
+        col_scope_label = "None (measures-only scope)"
+
+    if table_only_scope:
+        measures_df = measures_df.iloc[0:0].copy()
+        display_folder_label = "None (table-only scope)"
+        measure_table_label = "None (table-only scope)"
+    elif not measures_df.empty:
         measures_df = measures_df[
             measures_df.apply(lambda r: _matches_measure_scope(r, measure_tables_list, display_folders_list), axis=1)
         ].copy()

@@ -1277,6 +1277,8 @@ def _parse_dictionary_scope(
         known_tables = sorted(set(known_tables), key=len, reverse=True)
         q_lower = q.lower()
         excluded_cf = {table_override.casefold()} if table_override else set()
+        if folders_override:
+            excluded_cf.update(f.casefold() for f in folders_override)
         matched_tables = [
             t for t in known_tables
             if t.casefold() not in excluded_cf

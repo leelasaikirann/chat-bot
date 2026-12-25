@@ -1092,8 +1092,12 @@ class TestUserIsolationAndPbiService(unittest.TestCase):
                 measure_table_override=tbl_ov,
                 display_folders_override=f_ov,
             )
-        # Includes "Material Health" and subfolder "Material Health\Risk", excludes "Finance".
+        # Includes "Material Health" and subfolder "Material Health\Risk", excludes "Finance",
+        # and skips unrelated tables/columns/relationships for a folder-only request.
         self.assertEqual(stats["measures"], 2)
+        self.assertEqual(stats["tables"], 0)
+        self.assertEqual(stats["columns"], 0)
+        self.assertEqual(stats["relationships"], 0)
 
     def test_chat_dictionary_selected_table_filter(self) -> None:
         from unittest.mock import patch
@@ -1173,10 +1177,30 @@ class TestUserIsolationAndPbiService(unittest.TestCase):
         self.assertEqual(stats_one["tables"], 1)
         self.assertEqual(stats_one["columns"], 1)
         self.assertEqual(stats_one["relationships"], 2)
+        self.assertEqual(stats_one["measures"], 0)
 
         self.assertEqual(stats_two["tables"], 2)
         self.assertEqual(stats_two["columns"], 2)
         self.assertEqual(stats_two["relationships"], 2)
+        self.assertEqual(stats_two["measures"], 0)
+
+        # Combined table + folder request keeps both scopes.
+        with patch(
+            "data_dictionary.call_llm_with_auto_split",
+            side_effect=lambda items, *_: {i["name"]: f"Desc {i['name']}" for i in items},
+        ):
+            _, _, stats_both = generate_data_dictionary(
+                model=loaded,
+                primary_provider="groq",
+                primary_key="gsk_test",
+                primary_model="openai/gpt-oss-120b",
+                cache_store={},
+                column_tables_override=["Fact_Sales"],
+                display_folders_override=["Sales"],
+            )
+        self.assertEqual(stats_both["tables"], 1)
+        self.assertEqual(stats_both["columns"], 1)
+        self.assertEqual(stats_both["measures"], 1)
 
 
 if __name__ == "__main__":
