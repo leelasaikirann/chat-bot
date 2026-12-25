@@ -520,6 +520,8 @@ def generate_data_dictionary(
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, bytes, Dict[str, Any]]:
     """Generate a formatted 5-sheet AI Data Dictionary (.xlsx) for the active semantic model."""
+    started_at = time.monotonic()
+
     def _log(msg: str) -> None:
         if progress_cb:
             progress_cb(msg)
@@ -752,6 +754,13 @@ def generate_data_dictionary(
 
     output_filename = f"Data_Dictionary_{clean_ws}_{clean_model}_{generated_date}.xlsx"
     active_prov_names = ", ".join(dict.fromkeys(p for p, _, _ in candidates))
+    elapsed_s = round(time.monotonic() - started_at, 1)
+    if elapsed_s >= 60:
+        mins = int(elapsed_s // 60)
+        rem_s = int(round(elapsed_s % 60))
+        duration_label = f"{mins}m {rem_s}s"
+    else:
+        duration_label = f"{elapsed_s:.1f}s"
 
     summary_df = pd.DataFrame(
         [
@@ -759,6 +768,7 @@ def generate_data_dictionary(
             {"Metric": "Semantic Model Name", "Value": model_name},
             {"Metric": "Output Filename", "Value": output_filename},
             {"Metric": "Generated On (IST)", "Value": datetime.now(IST_TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")},
+            {"Metric": "Generation Time", "Value": duration_label},
             {"Metric": "Active AI Providers", "Value": active_prov_names},
             {"Metric": "Use Native Model Descriptions", "Value": str(USE_NATIVE_MODEL_DESCRIPTIONS)},
             {"Metric": "Column Table Scope", "Value": col_scope_label},
@@ -794,6 +804,8 @@ def generate_data_dictionary(
     stats = {
         "output_filename": output_filename,
         "measure_table": measure_table_label,
+        "duration_seconds": elapsed_s,
+        "duration_label": duration_label,
         "tables": int(len(tables_export_df)),
         "columns": int(len(columns_export_df)),
         "columns_ai": int(col_newly_generated_count),

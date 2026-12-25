@@ -1247,6 +1247,16 @@ function renderDictionaryJobBlock(jobId) {
   box.append(statusLine, logEl, downloadLink);
 
   let stopped = false;
+  const startedMs = Date.now();
+  const formatElapsed = (sec) => {
+    if (sec >= 60) {
+      const m = Math.floor(sec / 60);
+      const r = Math.floor(sec % 60);
+      return `${m}m ${r}s`;
+    }
+    return `${sec.toFixed(1)}s`;
+  };
+
   const poll = async () => {
     if (stopped) return;
     try {
@@ -1257,8 +1267,10 @@ function renderDictionaryJobBlock(jobId) {
       if (st.status === "done") {
         stopped = true;
         const s = st.summary || {};
-        statusLine.textContent = `Ready: ${st.filename || "Data Dictionary"}`;
+        const dur = s.duration_label || formatElapsed((Date.now() - startedMs) / 1000);
+        statusLine.textContent = `Ready: ${st.filename || "Data Dictionary"} (${dur})`;
         logEl.textContent =
+          `Time: ${dur} | ` +
           `Tables: ${s.tables ?? 0} | ` +
           `Columns: ${s.columns ?? 0} (AI: ${s.columns_ai ?? 0}, Cached: ${s.columns_reused ?? 0}) | ` +
           `Measures: ${s.measures ?? 0} (AI: ${s.measures_ai ?? 0}, Cached: ${s.measures_reused ?? 0}) | ` +
@@ -1269,6 +1281,8 @@ function renderDictionaryJobBlock(jobId) {
         downloadLink.classList.remove("hidden");
         return;
       }
+      const liveElapsed = Math.floor((Date.now() - startedMs) / 1000);
+      statusLine.textContent = `Generating Excel Data Dictionary... (${liveElapsed}s)`;
       if (st.status === "error") {
         stopped = true;
         statusLine.textContent = "Data Dictionary Failed";

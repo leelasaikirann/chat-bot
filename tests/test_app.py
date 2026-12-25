@@ -873,6 +873,8 @@ class TestUserIsolationAndPbiService(unittest.TestCase):
             self.assertEqual(stats["tables"], 1)  # 00 Measures excluded
             self.assertEqual(stats["columns"], 1)  # Hidden InternalKey excluded
             self.assertEqual(stats["measures"], 1)
+            self.assertIn("duration_seconds", stats)
+            self.assertTrue(str(stats["duration_label"]).endswith("s"))
             self.assertTrue(fname.startswith("Data_Dictionary_EV_Inventory_Insight_"))
 
             # Re-run with cache: 0 AI calls!

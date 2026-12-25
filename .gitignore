@@ -7,6 +7,10 @@
 chatbot.log
 backups/
 data/
+github-upload/
+pbixChatbotVisual/
+.streamlit/
+CTI_Chatbot_Collaboration_Updated (1).py
 Python_Proj100 1/
 Python_Proj100 1.zip
 __pycache__/
