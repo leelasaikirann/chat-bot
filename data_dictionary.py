@@ -24,8 +24,12 @@ from gemini_analyst import (
 )
 from pbi_service import (
     download_lakehouse_file,
+    execute_dax_query,
+    extract_m_rename_map,
+    extract_source_table,
     list_lakehouse_files,
     resolve_lakehouse_location,
+    resolve_original_column_name,
     upload_lakehouse_file,
 )
 from pbix_loader import LoadedModel, is_auto_date_table
@@ -35,6 +39,8 @@ from pbix_loader import LoadedModel, is_auto_date_table
 # ==============================================================================
 AI_BATCH_SIZE = 6
 MAX_BATCH_INPUT_TOKENS = 2500
+DEFAULT_COOLDOWN_SECONDS = 60
+MAX_SINGLE_WAIT_SECONDS = 180
 USE_NATIVE_MODEL_DESCRIPTIONS = False
 DEFAULT_LAKEHOUSE_NAME = "Documentation_Lakehouse"
 
@@ -136,6 +142,111 @@ COLUMN_PROMPT_HASH = hashlib.sha256(COLUMN_PROMPT_TEMPLATE.encode("utf-8")).hexd
 
 class PayloadTooLargeError(Exception):
     """Raised when a batch exceeds the active model's token/payload limit."""
+
+
+class _LLMHTTPError(Exception):
+    """Internal error carrying HTTP status code and headers for cooldown/disable rules."""
+
+    def __init__(self, status_code: int, message: str, headers: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(f"HTTP {status_code}: {message}")
+        self.status_code = status_code
+        self.message = message
+        self.headers = headers or {}
+
+
+def parse_retry_after_seconds(resp_headers: Optional[Dict[str, Any]]) -> float:
+    lower_headers = {str(k).lower(): v for k, v in (resp_headers or {}).items()}
+    retry_header = lower_headers.get("retry-after")
+    try:
+        return max(float(retry_header), 5.0)
+    except (TypeError, ValueError):
+        return float(DEFAULT_COOLDOWN_SECONDS)
+
+
+def _extract_http_status(exc: Exception) -> Tuple[Optional[int], Dict[str, Any]]:
+    if isinstance(exc, _LLMHTTPError):
+        return exc.status_code, exc.headers
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        sc = getattr(resp, "status_code", None)
+        if isinstance(sc, int):
+            hdrs = dict(getattr(resp, "headers", {}) or {})
+            return sc, hdrs
+    sc = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if isinstance(sc, int):
+        return sc, dict(getattr(exc, "headers", {}) or {})
+    m = re.search(r"\bHTTP\s+(\d{3})\b", str(exc), flags=re.IGNORECASE)
+    if m:
+        return int(m.group(1)), {}
+    msg = str(exc).lower()
+    if "413" in msg or "request too large" in msg or "tokens per minute" in msg:
+        return 413, {}
+    if "429" in msg or "resource_exhausted" in msg or "rate limit" in msg:
+        return 429, {}
+    if "503" in msg or "service unavailable" in msg:
+        return 503, {}
+    if "401" in msg or "api_key_invalid" in msg or "invalid api key" in msg or "unauthorized" in msg:
+        return 401, {}
+    if "403" in msg or "permission_denied" in msg or "forbidden" in msg:
+        return 403, {}
+    if "404" in msg or "model_not_found" in msg or "not found" in msg:
+        return 404, {}
+    if "400" in msg:
+        return 400, {}
+    return None, {}
+
+
+def is_system_table(table_name: Any) -> bool:
+    name = str(table_name).strip()
+    return name.startswith("DateTableTemplate_") or name.startswith("LocalDateTable_") or is_auto_date_table(name)
+
+
+def filter_system_objects(
+    tables_df: pd.DataFrame,
+    columns_df: pd.DataFrame,
+    relationships_df: pd.DataFrame,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Remove system date tables, private/variation-only tables, and RowNumber columns."""
+    system_tables: set[str] = set()
+
+    if not tables_df.empty:
+        for _, row in tables_df.iterrows():
+            t_name = str(row.get("Name", "")).strip()
+            is_private = str(row.get("IsPrivate", "")).strip().lower() == "true"
+            is_variation = str(row.get("ShowAsVariationOnly", "")).strip().lower() == "true"
+            if is_private or is_variation or is_system_table(t_name):
+                system_tables.add(t_name)
+        tables_df = tables_df[
+            ~tables_df["Name"].astype(str).str.strip().isin(system_tables)
+        ].copy()
+
+    if not columns_df.empty and "Table" in columns_df.columns:
+        is_row_number = pd.Series(False, index=columns_df.index)
+        if "Type" in columns_df.columns:
+            is_row_number = is_row_number | (
+                columns_df["Type"].astype(str).str.strip().str.lower() == "rownumber"
+            )
+        if "Name" in columns_df.columns:
+            is_row_number = is_row_number | columns_df["Name"].astype(str).str.startswith("RowNumber-")
+
+        columns_df = columns_df[
+            ~columns_df["Table"].astype(str).str.strip().isin(system_tables)
+            & ~columns_df["Table"].astype(str).apply(is_system_table)
+            & ~is_row_number
+        ].copy()
+
+    if not relationships_df.empty:
+        from_col = "FromTable" if "FromTable" in relationships_df.columns else None
+        to_col = "ToTable" if "ToTable" in relationships_df.columns else None
+        if from_col and to_col:
+            relationships_df = relationships_df[
+                ~relationships_df[from_col].astype(str).str.strip().isin(system_tables)
+                & ~relationships_df[to_col].astype(str).str.strip().isin(system_tables)
+                & ~relationships_df[from_col].astype(str).apply(is_system_table)
+                & ~relationships_df[to_col].astype(str).apply(is_system_table)
+            ].copy()
+
+    return tables_df, columns_df, relationships_df
 
 
 def _is_blank(val: Any) -> bool:
@@ -266,43 +377,82 @@ def _call_single_llm_json(provider: str, api_key: str, model_name: str, prompt: 
 def invoke_llm_with_fallback(
     prompt: str,
     candidates: List[Tuple[str, str, str]],
-    max_attempts: int = 12,
+    max_cooldown_rounds: int = 15,
 ) -> Dict[str, Any]:
-    broken_providers: set[str] = set()
-    errors: List[str] = []
-    attempts = 0
-    saw_payload_too_large = False
+    """Call LLM candidates matching ai_data_dictionary_generator.py error, disable, and cooldown rules."""
+    disabled_models: set[Tuple[str, str]] = set()
+    cooldown_until: Dict[Tuple[str, str], float] = {}
+    last_error: Optional[str] = None
 
-    for prov, key, model in candidates:
-        if prov in broken_providers:
-            continue
-        if attempts >= max_attempts:
-            break
-        attempts += 1
+    for _ in range(max_cooldown_rounds):
+        enabled = [(p, k, m) for (p, k, m) in candidates if (p, m) not in disabled_models]
+        if not enabled:
+            raise RuntimeError(
+                f"All configured models across active providers are unavailable/disabled. Last error: {last_error}"
+            )
 
-        try:
-            return _call_single_llm_json(prov, key, model, prompt)
-        except Exception as exc:
-            msg = str(exc).lower()
-            if "413" in msg or "request too large" in msg or "tokens per minute" in msg:
-                saw_payload_too_large = True
-                mark_model_cooldown(prov, model, 30)
-                errors.append(f"{prov}/{model}: {exc}")
+        now = time.time()
+        tried_any_ready = False
+
+        for prov, key, model in candidates:
+            model_key = (prov, model)
+            if model_key in disabled_models:
+                continue
+            if cooldown_until.get(model_key, 0.0) > now:
                 continue
 
-            provider_broken, retryable, cooldown_s = _classify_llm_error(exc)
-            if provider_broken:
-                broken_providers.add(prov)
-            elif cooldown_s > 0:
-                mark_model_cooldown(prov, model, cooldown_s)
-            errors.append(f"{prov}/{model}: {exc}")
-            if not retryable:
-                break
+            tried_any_ready = True
+            try:
+                return _call_single_llm_json(prov, key, model, prompt)
+            except PayloadTooLargeError:
+                raise
+            except Exception as exc:
+                status_code, resp_headers = _extract_http_status(exc)
+                err_preview = str(exc)[:250]
+                last_error = f"{prov}/{model} -> {err_preview}"
 
-    if saw_payload_too_large and len(errors) == attempts:
-        raise PayloadTooLargeError(" | ".join(errors[:3]))
+                if status_code in (401, 403):
+                    for p_n, _, m_id in candidates:
+                        if p_n == prov:
+                            disabled_models.add((p_n, m_id))
+                    continue
 
-    raise RuntimeError(" | ".join(errors[:4]) or "All configured models failed for data dictionary batch.")
+                if status_code == 413:
+                    raise PayloadTooLargeError(err_preview) from exc
+
+                if status_code in (400, 404):
+                    disabled_models.add(model_key)
+                    continue
+
+                if status_code in (429, 503):
+                    wait_sec = parse_retry_after_seconds(resp_headers)
+                    cooldown_until[model_key] = time.time() + wait_sec
+                    mark_model_cooldown(prov, model, wait_sec)
+                    continue
+
+                # Unexpected error: try next candidate briefly.
+                time.sleep(2)
+                continue
+
+        enabled = [(p, k, m) for (p, k, m) in candidates if (p, m) not in disabled_models]
+        if not enabled:
+            raise RuntimeError(
+                f"All configured models across active providers are unavailable/disabled. Last error: {last_error}"
+            )
+
+        soonest_ready = min(cooldown_until.get((p, m), time.time()) for (p, _, m) in enabled)
+        sleep_sec = max(1.0, soonest_ready - time.time()) + 1.0
+
+        if sleep_sec > MAX_SINGLE_WAIT_SECONDS:
+            raise RuntimeError(
+                f"Required cooldown ({sleep_sec:.0f}s) exceeds MAX_SINGLE_WAIT_SECONDS ({MAX_SINGLE_WAIT_SECONDS}s). "
+                "Daily quota (TPD/RPD) may be exhausted across all active models."
+            )
+
+        _ = tried_any_ready
+        time.sleep(sleep_sec)
+
+    raise RuntimeError(f"LLM requests exhausted after {max_cooldown_rounds} cooldown rounds. Last error: {last_error}")
 
 
 def call_llm_with_auto_split(
@@ -326,6 +476,93 @@ def call_llm_with_auto_split(
             trimmed_item["formula"] = str(trimmed_item["formula"])[:6000] + " ... [truncated]"
             return invoke_llm_with_fallback(f"{prompt_template}{json.dumps([trimmed_item])}", candidates)
         raise
+
+
+def _fetch_info_view_frames(
+    model: LoadedModel,
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Query INFO.VIEW.* and INFO.* partition source metadata for live PBI Service models, falling back to loaded frames."""
+    if model.source_type == "pbi_service" and model.pbi_config and model.workspace_id and model.dataset_id:
+        try:
+            if progress_cb:
+                progress_cb("Querying INFO.VIEW metadata from semantic model...")
+            tables_df = execute_dax_query(model.pbi_config, model.workspace_id, model.dataset_id, "EVALUATE INFO.VIEW.TABLES()")
+            columns_df = execute_dax_query(model.pbi_config, model.workspace_id, model.dataset_id, "EVALUATE INFO.VIEW.COLUMNS()")
+            measures_df = execute_dax_query(model.pbi_config, model.workspace_id, model.dataset_id, "EVALUATE INFO.VIEW.MEASURES()")
+            relationships_df = execute_dax_query(model.pbi_config, model.workspace_id, model.dataset_id, "EVALUATE INFO.VIEW.RELATIONSHIPS()")
+
+            # Resolve Source Table and chained-rename Source Column via INFO.TABLES/PARTITIONS/COLUMNS.
+            source_table_map: Dict[str, str] = {}
+            source_col_map: Dict[Tuple[str, str], str] = {}
+            try:
+                raw_tables_df = execute_dax_query(model.pbi_config, model.workspace_id, model.dataset_id, "EVALUATE INFO.TABLES()")
+                raw_cols_df = execute_dax_query(model.pbi_config, model.workspace_id, model.dataset_id, "EVALUATE INFO.COLUMNS()")
+                parts_df = execute_dax_query(model.pbi_config, model.workspace_id, model.dataset_id, "EVALUATE INFO.PARTITIONS()")
+                if not raw_tables_df.empty and "ID" in raw_tables_df.columns and "Name" in raw_tables_df.columns:
+                    table_id_to_name = dict(zip(raw_tables_df["ID"], raw_tables_df["Name"]))
+                    table_rename_maps: Dict[str, Dict[str, str]] = {}
+                    if not parts_df.empty and "QueryDefinition" in parts_df.columns and "TableID" in parts_df.columns:
+                        for table_id, group in parts_df.groupby("TableID"):
+                            model_tbl = str(table_id_to_name.get(table_id, "")).strip()
+                            if not model_tbl:
+                                continue
+                            q_series = group["QueryDefinition"].dropna().astype(str)
+                            q_text = q_series.iloc[0] if not q_series.empty else ""
+                            source_table_map[model_tbl] = extract_source_table(q_text, model_tbl)
+                            table_rename_maps[model_tbl.casefold()] = extract_m_rename_map(q_text)
+                    if not raw_cols_df.empty and "TableID" in raw_cols_df.columns:
+                        for _, row in raw_cols_df.iterrows():
+                            tbl_name = str(table_id_to_name.get(row.get("TableID"), "")).strip()
+                            exp_name = "" if _is_blank(row.get("ExplicitName")) else str(row.get("ExplicitName")).strip()
+                            inf_name = "" if _is_blank(row.get("InferredName")) else str(row.get("InferredName")).strip()
+                            col_name = exp_name or inf_name
+                            raw_src = "" if _is_blank(row.get("SourceColumn")) else str(row.get("SourceColumn")).strip()
+                            if not tbl_name or not col_name:
+                                continue
+                            t_cf = tbl_name.casefold()
+                            c_cf = col_name.casefold()
+                            renames = table_rename_maps.get(t_cf, {})
+                            if raw_src and raw_src.casefold() in renames:
+                                final_src = resolve_original_column_name(raw_src, renames)
+                            elif c_cf in renames:
+                                final_src = resolve_original_column_name(col_name, renames)
+                            else:
+                                final_src = raw_src
+                            if final_src:
+                                source_col_map[(t_cf, c_cf)] = final_src
+            except Exception as exc:
+                if progress_cb:
+                    progress_cb(f"Partition source metadata warning ({exc}).")
+
+            tables_df, columns_df, relationships_df = filter_system_objects(tables_df, columns_df, relationships_df)
+            if not tables_df.empty and "Name" in tables_df.columns:
+                tables_df["Source Table"] = tables_df["Name"].astype(str).str.strip().map(
+                    lambda t: source_table_map.get(t, t)
+                )
+            if not columns_df.empty and "Table" in columns_df.columns:
+                columns_df["Source Table"] = columns_df["Table"].astype(str).str.strip().map(
+                    lambda t: source_table_map.get(t, t)
+                )
+                def _lookup_src(row: pd.Series) -> str:
+                    t_key = str(row.get("Table", "")).strip().casefold()
+                    c_key = str(row.get("Name", "")).strip().casefold()
+                    mapped = source_col_map.get((t_key, c_key), "")
+                    if mapped:
+                        return mapped
+                    if "SourceColumn" in row.index and not _is_blank(row.get("SourceColumn")):
+                        return str(row.get("SourceColumn")).strip()
+                    return ""
+                columns_df["Source Column"] = columns_df.apply(_lookup_src, axis=1)
+
+            return tables_df, columns_df, measures_df, relationships_df
+        except Exception as exc:
+            if progress_cb:
+                progress_cb(f"INFO.VIEW query unavailable ({exc}); using loaded model schema.")
+
+    tables_df, columns_df, measures_df, relationships_df = _prepare_model_frames(model)
+    tables_df, columns_df, relationships_df = filter_system_objects(tables_df, columns_df, relationships_df)
+    return tables_df, columns_df, measures_df, relationships_df
 
 
 def _prepare_model_frames(
@@ -682,7 +919,7 @@ def generate_data_dictionary(
     if not candidates:
         raise ValueError("Configure at least one AI provider API key before generating a data dictionary.")
 
-    tables_df, columns_df, measures_df, relationships_df = _prepare_model_frames(model)
+    tables_df, columns_df, measures_df, relationships_df = _fetch_info_view_frames(model, progress_cb=_log)
 
     # Pick Measure Table: explicit override > TARGET_MEASURE_TABLE > table containing requested folder > first alphabetical table with measures.
     display_folders_list = (
@@ -1008,7 +1245,7 @@ def generate_data_dictionary(
     measures_export_df = _select_existing_columns(measures_for_export, MEASURE_KEEP_COLS)
     relationships_export_df = _select_existing_columns(relationships_df, RELATIONSHIP_KEEP_COLS)
 
-    active_prov_names = ", ".join(dict.fromkeys(p for p, _, _ in candidates))
+    active_prov_names = ", ".join(dict.fromkeys(p.title() for p, _, _ in candidates))
     elapsed_s = round(time.monotonic() - started_at, 1)
     if elapsed_s >= 60:
         mins = int(elapsed_s // 60)
@@ -1037,11 +1274,11 @@ def generate_data_dictionary(
             {"Metric": "Column Prompt Hash", "Value": COLUMN_PROMPT_HASH},
             {"Metric": "Total Tables", "Value": len(tables_export_df)},
             {"Metric": "Columns In Scope", "Value": len(columns_export_df)},
-            {"Metric": "Columns Reused From Cache", "Value": col_reused_count},
+            {"Metric": "Columns Reused From Previous Version", "Value": col_reused_count},
             {"Metric": "Columns Newly Generated by AI", "Value": col_newly_generated_count},
             {"Metric": "Total Columns With Descriptions", "Value": col_documented_count},
             {"Metric": "Measures In Scope", "Value": len(measures_export_df)},
-            {"Metric": "Measures Reused From Cache", "Value": reused_count},
+            {"Metric": "Measures Reused From Previous Version", "Value": reused_count},
             {"Metric": "Measures Newly Generated by AI", "Value": newly_generated_count},
             {"Metric": "Total Measures With Descriptions", "Value": documented_count},
             {"Metric": "Total Relationships", "Value": len(relationships_export_df)},

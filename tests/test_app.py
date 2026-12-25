@@ -1312,6 +1312,109 @@ class TestUserIsolationAndPbiService(unittest.TestCase):
             self.assertEqual(s3["columns_ai"], 0)
             self.assertEqual(mock_llm.call_count, 2)
 
+    def test_notebook_parity_rules(self) -> None:
+        import io
+        from unittest.mock import patch
+        import data_dictionary as dd
+        from pbix_loader import LoadedModel
+
+        # Rule 6 & 7 constants
+        self.assertEqual(dd.AI_BATCH_SIZE, 6)
+        self.assertEqual(dd.MAX_BATCH_INPUT_TOKENS, 2500)
+        self.assertEqual(dd.DEFAULT_COOLDOWN_SECONDS, 60)
+        self.assertEqual(dd.MAX_SINGLE_WAIT_SECONDS, 180)
+        self.assertEqual(dd.parse_retry_after_seconds({"Retry-After": "2"}), 5.0)
+        self.assertEqual(dd.parse_retry_after_seconds({"retry-after": "15"}), 15.0)
+        self.assertEqual(dd.parse_retry_after_seconds({}), 60.0)
+
+        # Rule 1: filter_system_objects removes system dates, private/variation tables, RowNumber columns
+        t_df = pd.DataFrame(
+            [
+                {"Name": "Sales", "IsPrivate": False, "ShowAsVariationOnly": False},
+                {"Name": "HiddenPriv", "IsPrivate": True, "ShowAsVariationOnly": False},
+                {"Name": "VarTbl", "IsPrivate": False, "ShowAsVariationOnly": True},
+                {"Name": "LocalDateTable_123", "IsPrivate": False, "ShowAsVariationOnly": False},
+                {"Name": "DateTableTemplate_1", "IsPrivate": False, "ShowAsVariationOnly": False},
+            ]
+        )
+        c_df = pd.DataFrame(
+            [
+                {"Table": "Sales", "Name": "Amount", "Type": "Data"},
+                {"Table": "Sales", "Name": "RowNumber-2662979B", "Type": "Data"},
+                {"Table": "Sales", "Name": "InternalRN", "Type": "RowNumber"},
+                {"Table": "HiddenPriv", "Name": "X", "Type": "Data"},
+                {"Table": "LocalDateTable_123", "Name": "Date", "Type": "Data"},
+            ]
+        )
+        r_df = pd.DataFrame(
+            [
+                {"FromTable": "Sales", "ToTable": "Sales"},
+                {"FromTable": "Sales", "ToTable": "LocalDateTable_123"},
+                {"FromTable": "HiddenPriv", "ToTable": "Sales"},
+            ]
+        )
+        ft, fc, fr = dd.filter_system_objects(t_df, c_df, r_df)
+        self.assertEqual(list(ft["Name"]), ["Sales"])
+        self.assertEqual(list(fc["Name"]), ["Amount"])
+        self.assertEqual(len(fr), 1)
+
+        # Rule 7: 401/403 disables provider, 400/404 disables only that model, 413 raises PayloadTooLargeError
+        calls = []
+
+        def fake_call(prov, _key, model, _prompt):
+            calls.append((prov, model))
+            if prov == "groq" and model == "bad-auth":
+                raise dd._LLMHTTPError(403, "forbidden")
+            if prov == "gemini" and model == "missing-model":
+                raise dd._LLMHTTPError(404, "not found")
+            return {"Total Sales": "Calculated by summing sales."}
+
+        with patch("data_dictionary._call_single_llm_json", side_effect=fake_call):
+            out = dd.invoke_llm_with_fallback(
+                "prompt",
+                [("groq", "k1", "bad-auth"), ("groq", "k1", "skipped-after-403"), ("gemini", "k2", "missing-model"), ("gemini", "k2", "ok-model")],
+            )
+        self.assertEqual(out, {"Total Sales": "Calculated by summing sales."})
+        self.assertEqual(calls, [("groq", "bad-auth"), ("gemini", "missing-model"), ("gemini", "ok-model")])
+
+        with patch("data_dictionary._call_single_llm_json", side_effect=dd._LLMHTTPError(413, "too large")):
+            with self.assertRaises(dd.PayloadTooLargeError):
+                dd.invoke_llm_with_fallback("prompt", [("groq", "k1", "m1")])
+
+        with patch("data_dictionary._call_single_llm_json", side_effect=dd._LLMHTTPError(429, "limit", {"Retry-After": "999"})):
+            with self.assertRaisesRegex(RuntimeError, "MAX_SINGLE_WAIT_SECONDS"):
+                dd.invoke_llm_with_fallback("prompt", [("groq", "k1", "m1")])
+
+        # Rule 8: 5 sheets, exact column order, and notebook summary metric names
+        loaded = LoadedModel(
+            file_name="SalesModel",
+            tables={"Sales": pd.DataFrame({"Amount": [10]})},
+            schema_df=pd.DataFrame([{"TableName": "Sales", "ColumnName": "Amount", "PandasDataType": "int64", "IsHidden": False}]),
+            relationships_df=pd.DataFrame(),
+            measures_df=pd.DataFrame([{"TableName": "00 Measures", "Name": "Total Sales", "DisplayFolder": "KPIs", "Expression": "SUM(Sales[Amount])", "IsHidden": False}]),
+            calc_columns_df=pd.DataFrame(),
+            schema_prompt="Table Sales",
+        )
+        with patch("data_dictionary.call_llm_with_auto_split", side_effect=lambda items, *_: {i["name"]: f"Desc {i['name']}" for i in items}):
+            fname, xlsx_bytes, _ = dd.generate_data_dictionary(
+                model=loaded,
+                primary_provider="groq",
+                primary_key="gsk_test",
+                primary_model="openai/gpt-oss-20b",
+                cache_store={},
+            )
+        self.assertTrue(fname.startswith("Data_Dictionary_Local_PBIX_SalesModel_"))
+        xl = pd.ExcelFile(io.BytesIO(xlsx_bytes))
+        self.assertEqual(xl.sheet_names, ["Model Summary", "Tables", "Columns", "Measures", "Relationships"])
+        summary_df = xl.parse("Model Summary")
+        metrics = set(summary_df["Metric"].astype(str).tolist())
+        self.assertIn("Columns Reused From Previous Version", metrics)
+        self.assertIn("Measures Reused From Previous Version", metrics)
+        self.assertEqual(list(xl.parse("Tables").columns), dd.TABLE_KEEP_COLS)
+        self.assertEqual(list(xl.parse("Columns").columns), dd.COLUMN_KEEP_COLS)
+        self.assertEqual(list(xl.parse("Measures").columns), dd.MEASURE_KEEP_COLS)
+        self.assertEqual(list(xl.parse("Relationships").columns), dd.RELATIONSHIP_KEEP_COLS)
+
 
 if __name__ == "__main__":
     unittest.main()
