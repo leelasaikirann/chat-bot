@@ -6,6 +6,7 @@ import base64
 from dataclasses import dataclass
 import json
 import os
+import re
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -203,6 +204,89 @@ def _poll_fabric_lro(resp: requests.Response, token: str, max_wait_s: float = 45
     raise RuntimeError("Timed out waiting for Fabric semantic model definition.")
 
 
+def _join_expr(expr: Any) -> str:
+    if expr is None:
+        return ""
+    if isinstance(expr, list):
+        return "\n".join(str(x) for x in expr).strip()
+    return str(expr).strip()
+
+
+def extract_source_table(query_def: Any, fallback_table: str) -> str:
+    """Resolve physical source table name from Power Query M or SQL expression."""
+    if not isinstance(query_def, str) or not query_def.strip():
+        return fallback_table
+
+    m = re.search(r'EntityName\s*=\s*"([^"]+)"', query_def, re.IGNORECASE)
+    if m:
+        return m.group(1).strip()
+
+    item_matches = re.findall(r'Item\s*=\s*"([^"]+)"', query_def, re.IGNORECASE)
+    if item_matches:
+        return item_matches[-1].strip()
+
+    sql_matches = re.findall(
+        r'FROM\s+(?:(?:"[^"]+"|\[[^\]]+\]|[A-Za-z0-9_]+)\s*\.\s*){0,2}("[^"]+"|\[[^\]]+\]|[A-Za-z0-9_]+)',
+        query_def,
+        re.IGNORECASE,
+    )
+    if sql_matches:
+        return sql_matches[-1].strip().strip('"').strip("[]")
+
+    name_matches = re.findall(r'\{\s*\[\s*Name\s*=\s*"([^"]+)"', query_def, re.IGNORECASE)
+    if name_matches:
+        return name_matches[-1].strip()
+
+    return fallback_table
+
+
+def extract_m_rename_map(query_def: Any) -> Dict[str, str]:
+    """Extract {renamed_col_lower: original_source_col} from Power Query M rename pairs."""
+    rename_map: Dict[str, str] = {}
+    if not isinstance(query_def, str) or not query_def.strip():
+        return rename_map
+    for orig, renamed in re.findall(r'\{\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\}', query_def):
+        rename_map[renamed.strip().casefold()] = orig.strip()
+    return rename_map
+
+
+def resolve_original_column_name(name: str, renames: Dict[str, str]) -> str:
+    """Walk chained M rename pairs backwards to reach the original source column name."""
+    curr = str(name).strip()
+    visited: set[str] = set()
+    while curr and curr.casefold() in renames and curr.casefold() not in visited:
+        visited.add(curr.casefold())
+        curr = renames[curr.casefold()]
+    return curr
+
+
+def extract_tables_meta_from_tmsl(model_json: Dict[str, Any]) -> pd.DataFrame:
+    """Extract rich table-level metadata (Source Table, StorageMode, IsHidden, Expression) from model.bim JSON."""
+    model_obj = model_json.get("model", model_json)
+    rows: List[Dict[str, Any]] = []
+    for tbl in model_obj.get("tables", []):
+        t_name = str(tbl.get("name", "")).strip()
+        if not t_name or is_auto_date_table(t_name):
+            continue
+        if tbl.get("isPrivate") or tbl.get("showAsVariationOnly"):
+            continue
+        partitions = tbl.get("partitions", []) or []
+        part = partitions[0] if partitions else {}
+        src = part.get("source", {}) or {}
+        q_def = _join_expr(src.get("expression", ""))
+        storage_mode = str(part.get("mode", tbl.get("mode", "")) or "").strip()
+        rows.append(
+            {
+                "Name": t_name,
+                "Source Table": extract_source_table(q_def, t_name),
+                "StorageMode": storage_mode,
+                "IsHidden": bool(tbl.get("isHidden", False)),
+                "Expression": q_def,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
 def _parse_tmsl_model_json(model_json: Dict[str, Any]) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, List[str]]:
     """Extract schema, relationships, measures, calculated columns, and table names from model.bim JSON."""
     model_obj = model_json.get("model", model_json)
@@ -219,31 +303,56 @@ def _parse_tmsl_model_json(model_json: Dict[str, Any]) -> Tuple[pd.DataFrame, pd
             continue
         if tbl.get("isHidden") and t_name.startswith(AUTO_DATE_PREFIXES):
             continue
+        if tbl.get("isPrivate") or tbl.get("showAsVariationOnly"):
+            continue
         table_names.append(t_name)
+
+        partitions = tbl.get("partitions", []) or []
+        q_def = _join_expr((partitions[0].get("source", {}) or {}).get("expression", "")) if partitions else ""
+        src_table = extract_source_table(q_def, t_name)
+        renames = extract_m_rename_map(q_def)
 
         for col in tbl.get("columns", []):
             c_name = str(col.get("name", "")).strip()
-            if not c_name or c_name.startswith("RowNumber-"):
+            if not c_name or c_name.startswith("RowNumber-") or str(col.get("type", "")).strip() == "rowNumber":
                 continue
             dtype = str(col.get("dataType", "string"))
+            col_type = str(col.get("type", "data") or "data")
+            col_expr = _join_expr(col.get("expression", ""))
+            raw_src_col = str(col.get("sourceColumn", "") or "").strip()
+            if raw_src_col and raw_src_col.casefold() in renames:
+                resolved_src_col = resolve_original_column_name(raw_src_col, renames)
+            elif c_name.casefold() in renames:
+                resolved_src_col = resolve_original_column_name(c_name, renames)
+            else:
+                resolved_src_col = raw_src_col
+
             schema_rows.append(
                 {
                     "TableName": t_name,
+                    "Source Table": src_table,
                     "ColumnName": c_name,
+                    "Source Column": resolved_src_col,
+                    "Description": str(col.get("description", "") or "").strip(),
                     "PandasDataType": dtype,
+                    "Type": col_type,
+                    "Expression": col_expr,
+                    "FormatString": str(col.get("formatString", "") or "").strip(),
+                    "SummarizeBy": str(col.get("summarizeBy", "") or "").strip(),
                     "IsHidden": bool(col.get("isHidden", False)),
+                    "IsKey": bool(col.get("isKey", False)),
+                    "IsUnique": bool(col.get("isUnique", False)),
+                    "IsNullable": col.get("isNullable", True),
+                    "SortByColumn": str(col.get("sortByColumn", "") or "").strip(),
                     "DisplayFolder": str(col.get("displayFolder", "") or "").strip(),
                 }
             )
-            if col.get("type") == "calculated" and col.get("expression"):
-                expr = col.get("expression")
-                if isinstance(expr, list):
-                    expr = "\n".join(str(x) for x in expr)
+            if col_type == "calculated" and col_expr:
                 calc_col_rows.append(
                     {
                         "TableName": t_name,
                         "ColumnName": c_name,
-                        "Expression": str(expr).strip(),
+                        "Expression": col_expr,
                     }
                 )
 
@@ -251,14 +360,15 @@ def _parse_tmsl_model_json(model_json: Dict[str, Any]) -> Tuple[pd.DataFrame, pd
             m_name = str(m.get("name", "")).strip()
             if not m_name:
                 continue
-            expr = m.get("expression", "")
-            if isinstance(expr, list):
-                expr = "\n".join(str(x) for x in expr)
+            expr = _join_expr(m.get("expression", ""))
             measure_rows.append(
                 {
                     "TableName": t_name,
                     "Name": m_name,
-                    "Expression": str(expr).strip(),
+                    "Description": str(m.get("description", "") or "").strip(),
+                    "Expression": expr,
+                    "DataType": str(m.get("dataType", "") or "").strip(),
+                    "IsHidden": bool(m.get("isHidden", False)),
                     "DisplayFolder": str(m.get("displayFolder", "") or "").strip(),
                 }
             )
@@ -271,14 +381,19 @@ def _parse_tmsl_model_json(model_json: Dict[str, Any]) -> Tuple[pd.DataFrame, pd
         tt = str(rel.get("toTable", "")).strip()
         tc = str(rel.get("toColumn", "")).strip()
         if ft in visible and tt in visible:
+            from_card = str(rel.get("fromCardinality", "many") or "many")
+            to_card = str(rel.get("toCardinality", "one") or "one")
             rel_rows.append(
                 {
                     "FromTableName": ft,
                     "FromColumnName": fc,
+                    "FromCardinality": from_card,
                     "ToTableName": tt,
                     "ToColumnName": tc,
-                    "Cardinality": str(rel.get("fromCardinality", "many")) + "To" + str(rel.get("toCardinality", "one")),
+                    "ToCardinality": to_card,
+                    "Cardinality": f"{from_card}To{to_card}",
                     "IsActive": bool(rel.get("isActive", True)),
+                    "CrossFilteringBehavior": str(rel.get("crossFilteringBehavior", "") or "").strip(),
                 }
             )
 
@@ -295,7 +410,7 @@ def _fetch_schema_via_fabric_tmsl(
     config: PbiConfig,
     workspace_id: str,
     dataset_id: str,
-) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, List[str]]:
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, List[str], pd.DataFrame]:
     token = get_access_token(config, FABRIC_SCOPE)
     url = f"{FABRIC_API_BASE}/workspaces/{workspace_id}/semanticModels/{dataset_id}/getDefinition?format=TMSL"
     resp = requests.post(url, headers=_headers(token), json={}, timeout=30)
@@ -307,7 +422,9 @@ def _fetch_schema_via_fabric_tmsl(
 
     decoded = base64.b64decode(model_part["payload"]).decode("utf-8")
     model_json = json.loads(decoded)
-    return _parse_tmsl_model_json(model_json)
+    schema_df, rel_df, measures_df, calc_cols_df, table_names = _parse_tmsl_model_json(model_json)
+    tables_meta_df = extract_tables_meta_from_tmsl(model_json)
+    return schema_df, rel_df, measures_df, calc_cols_df, table_names, tables_meta_df
 
 
 def _fetch_schema_via_admin_scanner(
@@ -544,16 +661,16 @@ def fetch_semantic_model_schema(
     config: PbiConfig,
     workspace_id: str,
     dataset_id: str,
-) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, List[str], str]:
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, List[str], str, pd.DataFrame]:
     """Fetch semantic model schema via Fabric TMSL API, falling back to Admin Scanner API."""
     errors: List[str] = []
 
     try:
-        schema_df, rel_df, measures_df, calc_cols_df, table_names = _fetch_schema_via_fabric_tmsl(
+        schema_df, rel_df, measures_df, calc_cols_df, table_names, tables_meta_df = _fetch_schema_via_fabric_tmsl(
             config, workspace_id, dataset_id
         )
         prompt = build_dax_schema_prompt(table_names, schema_df, rel_df, measures_df, calc_cols_df)
-        return schema_df, rel_df, measures_df, calc_cols_df, table_names, prompt
+        return schema_df, rel_df, measures_df, calc_cols_df, table_names, prompt, tables_meta_df
     except Exception as exc:
         errors.append(f"Fabric getDefinition: {exc}")
 
@@ -561,8 +678,11 @@ def fetch_semantic_model_schema(
         schema_df, rel_df, measures_df, calc_cols_df, table_names = _fetch_schema_via_admin_scanner(
             config, workspace_id, dataset_id
         )
+        tables_meta_df = pd.DataFrame(
+            [{"Name": t, "Source Table": t, "StorageMode": "", "IsHidden": False, "Expression": ""} for t in table_names]
+        )
         prompt = build_dax_schema_prompt(table_names, schema_df, rel_df, measures_df, calc_cols_df)
-        return schema_df, rel_df, measures_df, calc_cols_df, table_names, prompt
+        return schema_df, rel_df, measures_df, calc_cols_df, table_names, prompt, tables_meta_df
     except Exception as exc:
         errors.append(f"Scanner API: {exc}")
 

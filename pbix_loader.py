@@ -27,6 +27,7 @@ class LoadedModel:
     dataset_id: str = ""
     pbi_config: Any = field(default=None, repr=False)
     table_names: List[str] = field(default_factory=list)
+    tables_meta_df: pd.DataFrame = field(default_factory=pd.DataFrame)
 
 
 AUTO_DATE_PREFIXES = ("LocalDateTable_", "DateTableTemplate_")
@@ -181,7 +182,7 @@ def load_pbi_service_model(
     """Connect to a live Power BI Service / Fabric semantic model without uploading a .pbix file."""
     from pbi_service import fetch_semantic_model_schema
 
-    schema_df, rel_df, measures_df, calc_cols_df, table_names, prompt = fetch_semantic_model_schema(
+    schema_df, rel_df, measures_df, calc_cols_df, table_names, prompt, tables_meta_df = fetch_semantic_model_schema(
         config=config,
         workspace_id=workspace_id,
         dataset_id=dataset_id,
@@ -202,4 +203,5 @@ def load_pbi_service_model(
         dataset_id=dataset_id,
         pbi_config=config,
         table_names=table_names,
+        tables_meta_df=tables_meta_df,
     )

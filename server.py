@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import math
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -26,6 +27,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from chat_store import ChatStore
+from data_dictionary import generate_data_dictionary
 from gemini_analyst import (
     DEFAULT_MODELS_BY_PROVIDER,
     ChartSpec,
@@ -95,10 +97,6 @@ def is_cloud_mode() -> bool:
 
 def get_app_password() -> str:
     return os.getenv("APP_PASSWORD", "").strip()
-
-
-def get_global_output_instructions() -> str:
-    return os.getenv("CUSTOM_INSTRUCTIONS", "").strip()
 
 
 def get_app_users() -> Dict[str, str]:
@@ -236,6 +234,8 @@ class UserSession:
         self.chat_store: ChatStore = ChatStore() if persistent else ChatStore(file_path=None)
         self.pbi_config: PbiConfig = load_pbi_config_from_env()
         self.pbi_custom_creds: bool = False
+        self.dictionary_cache: Dict[str, Any] = {}
+        self.dictionary_jobs: Dict[str, Dict[str, Any]] = {}
 
     def touch(self) -> None:
         self.last_used = time.time()
@@ -391,6 +391,11 @@ class PbiConnectRequest(BaseModel):
     tenant_id: str = ""
     client_id: str = ""
     client_secret: str = ""
+
+
+class DictionaryStartRequest(BaseModel):
+    measure_table: Optional[str] = None
+    display_folders: Optional[List[str]] = None
 
 
 class ChatRequest(BaseModel):
@@ -741,7 +746,6 @@ def get_status(request: Request, response: Response) -> Dict[str, Any]:
             "auth_required": is_auth_required(),
             "users_mode": bool(get_app_users()),
             "pbi_configured": sess.pbi_config.is_configured(),
-            "has_global_instructions": bool(get_global_output_instructions()),
         }
 
 
@@ -1032,13 +1036,47 @@ def chat(req: ChatRequest, request: Request, response: Response) -> Dict[str, An
         if sess.persistent and not cloud:
             save_preferences(sess.prefs)
 
-    global_inst = get_global_output_instructions()
-    effective_instructions = "\n\n".join(part for part in (global_inst, glossary.strip()) if part)
-
     if PROVIDER_ENV_VARS.get(provider) and not api_key and not fallback_providers:
         raise HTTPException(status_code=400, detail=f"Please save your {provider} API key first.")
     if loaded is None:
         raise HTTPException(status_code=400, detail="Please connect a Power BI model or load a .pbix file first.")
+
+    if _is_data_dictionary_request(question):
+        job_id = _launch_dictionary_job(
+            sess=sess,
+            loaded=loaded,
+            provider=provider,
+            api_key=api_key,
+            model_name=model_name,
+            fallback_providers=fallback_providers,
+        )
+        payload = {
+            "answer_text": f"Generating AI Data Dictionary for **{loaded.file_name}** using your configured model rules.",
+            "python_code": "",
+            "query_language": "python",
+            "result": None,
+            "default_view": "numbers",
+            "follow_ups": [],
+            "used_provider": provider,
+            "used_model": model_name,
+            "fallback_note": "",
+            "dictionary_job_id": job_id,
+            "error": None,
+        }
+        with state.lock:
+            user_idx = sess.chat_store.append_turn(
+                question=question,
+                assistant_payload=payload,
+                pbix_file=loaded.file_name,
+            )
+            active_id = sess.chat_store.active_chat_id
+            chats = sess.chat_store.list_summaries()
+        return {
+            **payload,
+            "chat_id": active_id,
+            "user_message_index": user_idx,
+            "chats": chats,
+        }
 
     schema_only = privacy_mode == "schema_only"
     is_pbi_service = loaded.source_type == "pbi_service"
@@ -1057,7 +1095,7 @@ def chat(req: ChatRequest, request: Request, response: Response) -> Dict[str, An
                     dax,
                 ),
                 history=history_snapshot,
-                glossary=effective_instructions,
+                glossary=glossary,
                 schema_only_privacy=schema_only,
                 provider=provider,
                 fallback_providers=fallback_providers,
@@ -1070,7 +1108,7 @@ def chat(req: ChatRequest, request: Request, response: Response) -> Dict[str, An
                 schema_prompt=loaded.schema_prompt,
                 tables=loaded.tables,
                 history=history_snapshot,
-                glossary=effective_instructions,
+                glossary=glossary,
                 schema_only_privacy=schema_only,
                 provider=provider,
                 fallback_providers=fallback_providers,
@@ -1124,6 +1162,148 @@ def chat(req: ChatRequest, request: Request, response: Response) -> Dict[str, An
         "user_message_index": user_idx,
         "chats": chats,
     }
+
+
+def _is_data_dictionary_request(question: str) -> bool:
+    q = question.strip().lower()
+    if re.search(r"\b(generate|create|build|export|make|download|run)\b.*\bdata\s+dictionary\b", q):
+        return True
+    return bool(re.match(r"^data\s+dictionary\b", q))
+
+
+def _launch_dictionary_job(
+    *,
+    sess: UserSession,
+    loaded: LoadedModel,
+    provider: str,
+    api_key: str,
+    model_name: str,
+    fallback_providers: Dict[str, Tuple[str, List[str]]],
+    measure_table_override: Optional[str] = None,
+    display_folders_override: Optional[List[str]] = None,
+) -> str:
+    job_id = secrets.token_hex(8)
+    job: Dict[str, Any] = {
+        "id": job_id,
+        "status": "running",
+        "logs": ["Preparing model metadata..."],
+        "filename": "",
+        "bytes": None,
+        "summary": None,
+        "error": "",
+    }
+    with state.lock:
+        if len(sess.dictionary_jobs) >= 5:
+            oldest_key = next(iter(sess.dictionary_jobs))
+            sess.dictionary_jobs.pop(oldest_key, None)
+        sess.dictionary_jobs[job_id] = job
+
+    def _progress(msg: str) -> None:
+        with state.lock:
+            job["logs"].append(msg)
+            if len(job["logs"]) > 12:
+                job["logs"] = job["logs"][-12:]
+
+    def _worker() -> None:
+        try:
+            fname, xlsx_bytes, stats = generate_data_dictionary(
+                model=loaded,
+                primary_provider=provider,
+                primary_key=api_key,
+                primary_model=model_name,
+                fallback_providers=fallback_providers,
+                cache_store=sess.dictionary_cache,
+                measure_table_override=measure_table_override,
+                display_folders_override=display_folders_override,
+                progress_cb=_progress,
+            )
+            with state.lock:
+                job["filename"] = fname
+                job["bytes"] = xlsx_bytes
+                job["summary"] = stats
+                job["status"] = "done"
+                job["logs"].append(f"Ready: {fname}")
+        except Exception as exc:
+            with state.lock:
+                job["status"] = "error"
+                job["error"] = str(exc)
+                job["logs"].append(f"Failed: {exc}")
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return job_id
+
+
+@app.post("/api/dictionary/start")
+def start_dictionary(req: DictionaryStartRequest, request: Request, response: Response) -> Dict[str, Any]:
+    sess, new_cookie = _resolve_session(request)
+    _attach_anon_cookie(response, request, new_cookie)
+    cloud = is_cloud_mode()
+    with state.lock:
+        provider = sess.prefs.provider.strip().lower()
+        api_key = sess.api_keys.get(provider, "")
+        loaded = sess.loaded_model
+        model_name = sess.prefs.model_name
+        fallback_providers: Dict[str, Tuple[str, List[str]]] = {}
+        for p, env_var in PROVIDER_ENV_VARS.items():
+            if cloud and p == "ollama":
+                continue
+            p_key = sess.api_keys.get(p, "")
+            if env_var and not p_key:
+                continue
+            fallback_providers[p] = (p_key, _active_models_for(p))
+
+    if PROVIDER_ENV_VARS.get(provider) and not api_key and not fallback_providers:
+        raise HTTPException(status_code=400, detail=f"Please save your {provider} API key first.")
+    if loaded is None:
+        raise HTTPException(status_code=400, detail="Please connect a Power BI model or load a .pbix file first.")
+
+    job_id = _launch_dictionary_job(
+        sess=sess,
+        loaded=loaded,
+        provider=provider,
+        api_key=api_key,
+        model_name=model_name,
+        fallback_providers=fallback_providers,
+        measure_table_override=req.measure_table,
+        display_folders_override=req.display_folders,
+    )
+    return {"ok": True, "job_id": job_id}
+
+
+@app.get("/api/dictionary/status/{job_id}")
+def dictionary_status(job_id: str, request: Request, response: Response) -> Dict[str, Any]:
+    sess, new_cookie = _resolve_session(request)
+    _attach_anon_cookie(response, request, new_cookie)
+    with state.lock:
+        job = sess.dictionary_jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Data dictionary job not found or expired.")
+        return {
+            "id": job["id"],
+            "status": job["status"],
+            "logs": list(job["logs"]),
+            "filename": job["filename"],
+            "summary": job["summary"],
+            "error": job["error"],
+            "download_url": f"/api/dictionary/download/{job_id}" if job["status"] == "done" else "",
+        }
+
+
+@app.get("/api/dictionary/download/{job_id}")
+def dictionary_download(job_id: str, request: Request) -> Response:
+    sess, _ = _resolve_session(request)
+    with state.lock:
+        job = sess.dictionary_jobs.get(job_id)
+        if not job or job["status"] != "done" or not job["bytes"]:
+            raise HTTPException(status_code=404, detail="Data dictionary file is not available.")
+        data_bytes = job["bytes"]
+        fname = job["filename"] or "Data_Dictionary.xlsx"
+
+    return Response(
+        content=data_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
 
 
 @app.post("/api/chat/clear")

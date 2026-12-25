@@ -159,6 +159,7 @@ class ChatStore:
                 "used_provider": assistant_payload.get("used_provider", ""),
                 "used_model": assistant_payload.get("used_model", ""),
                 "fallback_note": assistant_payload.get("fallback_note", ""),
+                "dictionary_job_id": assistant_payload.get("dictionary_job_id", ""),
                 "error": assistant_payload.get("error"),
             }
         )

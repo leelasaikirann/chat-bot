@@ -1,0 +1,806 @@
+"""AI Data Dictionary Excel (.xlsx) generator for Power BI Semantic Models and .pbix files."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+import io
+import json
+import re
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from google import genai
+from google.genai import types
+from openpyxl.styles import Alignment, Font, PatternFill
+import pandas as pd
+
+from gemini_analyst import (
+    _build_model_candidates,
+    _call_openai_compat,
+    _classify_llm_error,
+    mark_model_cooldown,
+)
+from pbix_loader import LoadedModel, is_auto_date_table
+
+# ==============================================================================
+# CONFIGURATION & SCOPE SETTINGS (Edit directly in code)
+# ==============================================================================
+AI_BATCH_SIZE = 6
+MAX_BATCH_INPUT_TOKENS = 2500
+USE_NATIVE_MODEL_DESCRIPTIONS = False
+
+# Empty list [] = include ALL remaining tables (excluding the selected Measure Table)
+TARGET_COLUMN_TABLE: List[str] = []
+EXCLUDE_HIDDEN_COLUMNS = True
+
+# Empty string "" = auto-select the first alphabetical table containing measures (e.g. "00 Measures")
+TARGET_MEASURE_TABLE = ""
+# Empty list [] = all display folders inside the selected Measure Table
+TARGET_DISPLAY_FOLDER: List[str] = []
+INCLUDE_SUBFOLDERS = True
+EXCLUDE_HIDDEN_MEASURES = True
+
+TABLE_KEEP_COLS = [
+    "Name",
+    "Source Table",
+    "StorageMode",
+    "IsHidden",
+    "Expression",
+]
+
+COLUMN_KEEP_COLS = [
+    "Table",
+    "Source Table",
+    "Name",
+    "Source Column",
+    "Description",
+    "DataType",
+    "Type",
+    "Expression",
+    "FormatString",
+    "SummarizeBy",
+    "IsHidden",
+    "IsKey",
+    "IsUnique",
+    "IsNullable",
+    "SortByColumn",
+    "DisplayFolder",
+]
+
+MEASURE_KEEP_COLS = [
+    "Table",
+    "DisplayFolder",
+    "Name",
+    "Description",
+    "Expression",
+    "DataType",
+    "IsHidden",
+]
+
+RELATIONSHIP_KEEP_COLS = [
+    "FromTable",
+    "FromColumn",
+    "FromCardinality",
+    "ToTable",
+    "ToColumn",
+    "ToCardinality",
+    "IsActive",
+    "CrossFilteringBehavior",
+]
+
+IST_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
+
+MEASURE_PROMPT_TEMPLATE = (
+    "You are a senior Power BI analyst documenting semantic model measures for developers and executives.\n"
+    "For each measure, write one short paragraph based strictly on its DAX formula, in this order:\n"
+    "1. First, how it is calculated, starting with 'Calculated by'. Cover the inputs, operations, filters, "
+    "time intelligence and blank or zero handling.\n"
+    "2. Then, what it represents and which business question it helps answer.\n\n"
+    "STYLE RULES:\n"
+    "- Use 2 sentences, or 3 if the logic is complex.\n"
+    "- Do not use labels, headings or line breaks.\n"
+    "- Use plain English. Do not mention DAX function names such as DIVIDE or CALCULATE.\n"
+    "- Write measure and column names naturally, without square brackets or table prefixes.\n\n"
+    'Example Input: {"table": "Sales", "name": "Net Revenue", "formula": "SUM(Sales[Amount]) - SUM(Sales[Discount])"}\n'
+    'Example Output: {"Net Revenue": "Calculated by subtracting total Discount from total sales Amount. '
+    'It represents the revenue actually earned after customer discounts."}\n\n'
+    "Return ONLY a valid JSON object where each key is the exact measure name and each value is its description.\n\n"
+    "Measures to document:\n"
+)
+
+COLUMN_PROMPT_TEMPLATE = (
+    "You are a senior Power BI analyst documenting semantic model table columns for developers and business users.\n"
+    "For each column below, write 1 to 2 clear plain-English sentences explaining what data it holds and how it is used for reporting, grouping, or filtering.\n"
+    "If the column is a Calculated column with a DAX formula, briefly explain how it is derived first, followed by what it represents.\n\n"
+    "STYLE RULES:\n"
+    "- Write one short paragraph (1 to 2 sentences) with no labels, headings, or line breaks.\n"
+    "- Use plain English without square brackets or raw DAX function names.\n\n"
+    'Example Input: {"table": "Plant", "name": "Plant Code", "type": "Data", "data_type": "Text", "source_column": "PLANT_CD", "formula": "", "is_key": "True"}\n'
+    'Example Output: {"Plant Code": "Stores the unique identifier for each manufacturing or distribution plant. It is used as the primary key to link plant details with sales and inventory records."}\n\n'
+    "Return ONLY a valid JSON object where each key is the exact column name and each value is its description.\n\n"
+    "Columns to document:\n"
+)
+
+MEASURE_PROMPT_HASH = hashlib.sha256(MEASURE_PROMPT_TEMPLATE.encode("utf-8")).hexdigest()[:12]
+COLUMN_PROMPT_HASH = hashlib.sha256(COLUMN_PROMPT_TEMPLATE.encode("utf-8")).hexdigest()[:12]
+
+
+class PayloadTooLargeError(Exception):
+    """Raised when a batch exceeds the active model's token/payload limit."""
+
+
+def _is_blank(val: Any) -> bool:
+    if pd.isna(val):
+        return True
+    s = str(val).strip().lower()
+    return s in {"", "nan", "none", "<na>", "nat"}
+
+
+def _normalize_scope_list(val: Any) -> List[str]:
+    if val is None:
+        return []
+    if isinstance(val, (list, tuple, set)):
+        return [str(x).strip() for x in val if x is not None and not _is_blank(x)]
+    s = str(val).strip()
+    return [s] if s else []
+
+
+def _format_scope_label(items: List[str]) -> str:
+    return ", ".join(items) if items else "ALL"
+
+
+def _sanitize_filename_part(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", str(name).strip())
+    return cleaned.strip("_") or "Model"
+
+
+def _normalize_formula(formula: Any) -> str:
+    if pd.isna(formula):
+        return ""
+    return re.sub(r"\s+", " ", str(formula)).strip()
+
+
+def _select_existing_columns(df: pd.DataFrame, desired_cols: List[str]) -> pd.DataFrame:
+    if df.empty:
+        return pd.DataFrame(columns=desired_cols)
+    cols = [c for c in desired_cols if c in df.columns]
+    return df[cols].copy()
+
+
+def _matches_measure_scope(
+    row: pd.Series,
+    measure_tables_list: List[str],
+    display_folders_list: List[str],
+) -> bool:
+    table_val = "" if pd.isna(row.get("Table")) else str(row.get("Table")).strip()
+    folder_val = "" if pd.isna(row.get("DisplayFolder")) else str(row.get("DisplayFolder")).strip()
+
+    if measure_tables_list and table_val.casefold() not in {t.casefold() for t in measure_tables_list}:
+        return False
+
+    if not display_folders_list:
+        return True
+
+    folder_cf = folder_val.casefold()
+    for target_folder in display_folders_list:
+        tf_cf = target_folder.casefold()
+        if folder_cf == tf_cf:
+            return True
+        if INCLUDE_SUBFOLDERS and folder_cf.startswith(f"{tf_cf}\\"):
+            return True
+    return False
+
+
+def parse_llm_json(raw_reply: str) -> Dict[str, Any]:
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw_reply, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
+    match = re.search(r"\{[\s\S]*\}", cleaned)
+    if match:
+        cleaned = match.group(0)
+    data = json.loads(cleaned, strict=False)
+    return data if isinstance(data, dict) else {}
+
+
+def _estimate_tokens(text: str) -> int:
+    return max(1, len(text) // 3)
+
+
+def chunk_by_budget(
+    items: List[Dict[str, Any]],
+    prompt_template: str,
+    max_items: int = AI_BATCH_SIZE,
+    max_input_tokens: int = MAX_BATCH_INPUT_TOKENS,
+) -> List[List[Dict[str, Any]]]:
+    batches: List[List[Dict[str, Any]]] = []
+    current_batch: List[Dict[str, Any]] = []
+    base_tokens = _estimate_tokens(prompt_template)
+
+    for item in items:
+        candidate = current_batch + [item]
+        est_tokens = base_tokens + _estimate_tokens(json.dumps(candidate))
+        if current_batch and (len(candidate) > max_items or est_tokens > max_input_tokens):
+            batches.append(current_batch)
+            current_batch = [item]
+        else:
+            current_batch = candidate
+
+    if current_batch:
+        batches.append(current_batch)
+    return batches
+
+
+def _call_single_llm_json(provider: str, api_key: str, model_name: str, prompt: str) -> Dict[str, Any]:
+    if provider == "gemini":
+        client = genai.Client(api_key=api_key)
+        resp = client.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.3,
+            ),
+        )
+        return parse_llm_json(resp.text or "{}")
+
+    raw = _call_openai_compat(
+        provider=provider,
+        api_key=api_key,
+        model_name=model_name,
+        system_prompt="Return ONLY a valid JSON object matching the requested keys.",
+        user_prompt=prompt,
+        expect_json=True,
+        temperature=0.3,
+    )
+    return parse_llm_json(raw)
+
+
+def invoke_llm_with_fallback(
+    prompt: str,
+    candidates: List[Tuple[str, str, str]],
+    max_attempts: int = 12,
+) -> Dict[str, Any]:
+    broken_providers: set[str] = set()
+    errors: List[str] = []
+    attempts = 0
+    saw_payload_too_large = False
+
+    for prov, key, model in candidates:
+        if prov in broken_providers:
+            continue
+        if attempts >= max_attempts:
+            break
+        attempts += 1
+
+        try:
+            return _call_single_llm_json(prov, key, model, prompt)
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "413" in msg or "request too large" in msg or "tokens per minute" in msg:
+                saw_payload_too_large = True
+                mark_model_cooldown(prov, model, 30)
+                errors.append(f"{prov}/{model}: {exc}")
+                continue
+
+            provider_broken, retryable, cooldown_s = _classify_llm_error(exc)
+            if provider_broken:
+                broken_providers.add(prov)
+            elif cooldown_s > 0:
+                mark_model_cooldown(prov, model, cooldown_s)
+            errors.append(f"{prov}/{model}: {exc}")
+            if not retryable:
+                break
+
+    if saw_payload_too_large and len(errors) == attempts:
+        raise PayloadTooLargeError(" | ".join(errors[:3]))
+
+    raise RuntimeError(" | ".join(errors[:4]) or "All configured models failed for data dictionary batch.")
+
+
+def call_llm_with_auto_split(
+    items: List[Dict[str, Any]],
+    prompt_template: str,
+    candidates: List[Tuple[str, str, str]],
+) -> Dict[str, Any]:
+    prompt = f"{prompt_template}{json.dumps(items)}"
+    try:
+        return invoke_llm_with_fallback(prompt, candidates)
+    except PayloadTooLargeError:
+        if len(items) > 1:
+            mid = len(items) // 2
+            merged: Dict[str, Any] = {}
+            merged.update(call_llm_with_auto_split(items[:mid], prompt_template, candidates))
+            merged.update(call_llm_with_auto_split(items[mid:], prompt_template, candidates))
+            return merged
+
+        trimmed_item = dict(items[0])
+        if "formula" in trimmed_item and len(str(trimmed_item["formula"])) > 6000:
+            trimmed_item["formula"] = str(trimmed_item["formula"])[:6000] + " ... [truncated]"
+            return invoke_llm_with_fallback(f"{prompt_template}{json.dumps([trimmed_item])}", candidates)
+        raise
+
+
+def _prepare_model_frames(
+    model: LoadedModel,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Normalize LoadedModel frames into the column structure used by the Data Dictionary export."""
+    # Tables
+    if model.tables_meta_df is not None and not model.tables_meta_df.empty:
+        tables_df = model.tables_meta_df.copy()
+    else:
+        t_names = model.table_names or list(model.tables.keys())
+        tables_df = pd.DataFrame(
+            [
+                {
+                    "Name": t,
+                    "Source Table": t,
+                    "StorageMode": "Import" if model.source_type == "pbix" else "",
+                    "IsHidden": False,
+                    "Expression": "",
+                }
+                for t in t_names
+                if not is_auto_date_table(t)
+            ]
+        )
+
+    # Columns
+    s_df = model.schema_df.copy() if model.schema_df is not None else pd.DataFrame()
+    if s_df.empty:
+        col_rows = []
+        for t_name, df in model.tables.items():
+            if is_auto_date_table(t_name):
+                continue
+            for col in df.columns:
+                col_rows.append(
+                    {
+                        "Table": t_name,
+                        "Source Table": t_name,
+                        "Name": str(col),
+                        "Source Column": "",
+                        "Description": "",
+                        "DataType": str(df[col].dtype),
+                        "Type": "data",
+                        "Expression": "",
+                        "FormatString": "",
+                        "SummarizeBy": "",
+                        "IsHidden": False,
+                        "IsKey": False,
+                        "IsUnique": False,
+                        "IsNullable": True,
+                        "SortByColumn": "",
+                        "DisplayFolder": "",
+                    }
+                )
+        columns_df = pd.DataFrame(col_rows)
+    else:
+        columns_df = pd.DataFrame()
+        columns_df["Table"] = s_df["TableName"].astype(str) if "TableName" in s_df.columns else ""
+        columns_df["Source Table"] = (
+            s_df["Source Table"] if "Source Table" in s_df.columns else columns_df["Table"]
+        )
+        columns_df["Name"] = s_df["ColumnName"].astype(str) if "ColumnName" in s_df.columns else ""
+        columns_df["Source Column"] = s_df["Source Column"] if "Source Column" in s_df.columns else ""
+        columns_df["Description"] = s_df["Description"] if "Description" in s_df.columns else ""
+        columns_df["DataType"] = s_df["PandasDataType"] if "PandasDataType" in s_df.columns else ""
+        columns_df["Type"] = s_df["Type"] if "Type" in s_df.columns else "data"
+        columns_df["Expression"] = s_df["Expression"] if "Expression" in s_df.columns else ""
+        columns_df["FormatString"] = s_df["FormatString"] if "FormatString" in s_df.columns else ""
+        columns_df["SummarizeBy"] = s_df["SummarizeBy"] if "SummarizeBy" in s_df.columns else ""
+        columns_df["IsHidden"] = s_df["IsHidden"] if "IsHidden" in s_df.columns else False
+        columns_df["IsKey"] = s_df["IsKey"] if "IsKey" in s_df.columns else False
+        columns_df["IsUnique"] = s_df["IsUnique"] if "IsUnique" in s_df.columns else False
+        columns_df["IsNullable"] = s_df["IsNullable"] if "IsNullable" in s_df.columns else True
+        columns_df["SortByColumn"] = s_df["SortByColumn"] if "SortByColumn" in s_df.columns else ""
+        columns_df["DisplayFolder"] = s_df["DisplayFolder"] if "DisplayFolder" in s_df.columns else ""
+        columns_df = columns_df[~columns_df["Table"].apply(is_auto_date_table)].copy()
+
+    # Measures
+    m_raw = model.measures_df.copy() if model.measures_df is not None else pd.DataFrame()
+    if m_raw.empty:
+        measures_df = pd.DataFrame(columns=MEASURE_KEEP_COLS)
+    else:
+        measures_df = pd.DataFrame()
+        measures_df["Table"] = m_raw["TableName"].astype(str) if "TableName" in m_raw.columns else ""
+        measures_df["DisplayFolder"] = m_raw["DisplayFolder"] if "DisplayFolder" in m_raw.columns else ""
+        measures_df["Name"] = m_raw["Name"].astype(str) if "Name" in m_raw.columns else ""
+        measures_df["Description"] = m_raw["Description"] if "Description" in m_raw.columns else ""
+        measures_df["Expression"] = m_raw["Expression"] if "Expression" in m_raw.columns else ""
+        measures_df["DataType"] = m_raw["DataType"] if "DataType" in m_raw.columns else ""
+        measures_df["IsHidden"] = m_raw["IsHidden"] if "IsHidden" in m_raw.columns else False
+
+    # Relationships
+    r_raw = model.relationships_df.copy() if model.relationships_df is not None else pd.DataFrame()
+    if r_raw.empty:
+        relationships_df = pd.DataFrame(columns=RELATIONSHIP_KEEP_COLS)
+    else:
+        relationships_df = pd.DataFrame()
+        relationships_df["FromTable"] = r_raw["FromTableName"] if "FromTableName" in r_raw.columns else ""
+        relationships_df["FromColumn"] = r_raw["FromColumnName"] if "FromColumnName" in r_raw.columns else ""
+        relationships_df["FromCardinality"] = (
+            r_raw["FromCardinality"]
+            if "FromCardinality" in r_raw.columns
+            else (r_raw["Cardinality"] if "Cardinality" in r_raw.columns else "")
+        )
+        relationships_df["ToTable"] = r_raw["ToTableName"] if "ToTableName" in r_raw.columns else ""
+        relationships_df["ToColumn"] = r_raw["ToColumnName"] if "ToColumnName" in r_raw.columns else ""
+        relationships_df["ToCardinality"] = r_raw["ToCardinality"] if "ToCardinality" in r_raw.columns else ""
+        relationships_df["IsActive"] = r_raw["IsActive"] if "IsActive" in r_raw.columns else True
+        relationships_df["CrossFilteringBehavior"] = (
+            r_raw["CrossFilteringBehavior"] if "CrossFilteringBehavior" in r_raw.columns else ""
+        )
+
+    return tables_df, columns_df, measures_df, relationships_df
+
+
+def _load_session_cache(
+    cache_store: Optional[Dict[str, Any]],
+    model_key: str,
+) -> Tuple[Dict[Tuple[str, str], str], Dict[Tuple[str, str, str, str], str]]:
+    if not cache_store:
+        return {}, {}
+    entry = cache_store.get(model_key)
+    if not entry:
+        return {}, {}
+    if entry.get("native_flag") != USE_NATIVE_MODEL_DESCRIPTIONS:
+        return {}, {}
+    m_cache = entry.get("measures", {}) if entry.get("measure_hash") == MEASURE_PROMPT_HASH else {}
+    c_cache = entry.get("columns", {}) if entry.get("column_hash") == COLUMN_PROMPT_HASH else {}
+    return dict(m_cache), dict(c_cache)
+
+
+def _save_session_cache(
+    cache_store: Optional[Dict[str, Any]],
+    model_key: str,
+    measure_cache: Dict[Tuple[str, str], str],
+    column_cache: Dict[Tuple[str, str, str, str], str],
+) -> None:
+    if cache_store is None:
+        return
+    cache_store[model_key] = {
+        "native_flag": USE_NATIVE_MODEL_DESCRIPTIONS,
+        "measure_hash": MEASURE_PROMPT_HASH,
+        "column_hash": COLUMN_PROMPT_HASH,
+        "measures": measure_cache,
+        "columns": column_cache,
+    }
+
+
+def _render_xlsx_bytes(
+    summary_df: pd.DataFrame,
+    tables_export_df: pd.DataFrame,
+    columns_export_df: pd.DataFrame,
+    measures_export_df: pd.DataFrame,
+    relationships_export_df: pd.DataFrame,
+) -> bytes:
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        summary_df.to_excel(writer, sheet_name="Model Summary", index=False)
+        tables_export_df.to_excel(writer, sheet_name="Tables", index=False)
+        columns_export_df.to_excel(writer, sheet_name="Columns", index=False)
+        measures_export_df.to_excel(writer, sheet_name="Measures", index=False)
+        relationships_export_df.to_excel(writer, sheet_name="Relationships", index=False)
+
+        header_fill = PatternFill(start_color="1F2A44", end_color="1F2A44", fill_type="solid")
+        header_font = Font(color="FFFFFF", bold=True)
+
+        for _, ws in writer.sheets.items():
+            ws.freeze_panes = "A2"
+            if ws.max_row >= 1 and ws.max_column >= 1:
+                ws.auto_filter.ref = ws.dimensions
+
+            for cell in ws[1]:
+                cell.fill = header_fill
+                cell.font = header_font
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+
+            for col in ws.columns:
+                max_len = 0
+                col_letter = col[0].column_letter
+                for cell in col:
+                    val = "" if cell.value is None else str(cell.value)
+                    longest_line = max((len(line) for line in val.splitlines()), default=0)
+                    max_len = max(max_len, min(longest_line, 60))
+                    if cell.row > 1:
+                        cell.alignment = Alignment(wrap_text=True, vertical="top")
+                ws.column_dimensions[col_letter].width = max(max_len + 4, 12)
+
+    return buf.getvalue()
+
+
+def generate_data_dictionary(
+    *,
+    model: LoadedModel,
+    primary_provider: str,
+    primary_key: str,
+    primary_model: str,
+    fallback_providers: Optional[Dict[str, Tuple[str, List[str]]]] = None,
+    cache_store: Optional[Dict[str, Any]] = None,
+    measure_table_override: Optional[str] = None,
+    display_folders_override: Optional[List[str]] = None,
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> Tuple[str, bytes, Dict[str, Any]]:
+    """Generate a formatted 5-sheet AI Data Dictionary (.xlsx) for the active semantic model."""
+    def _log(msg: str) -> None:
+        if progress_cb:
+            progress_cb(msg)
+
+    candidates = _build_model_candidates(primary_provider, primary_key, primary_model, fallback_providers)
+    if not candidates:
+        raise ValueError("Configure at least one AI provider API key before generating a data dictionary.")
+
+    tables_df, columns_df, measures_df, relationships_df = _prepare_model_frames(model)
+
+    # Pick Measure Table: explicit override > TARGET_MEASURE_TABLE > first alphabetical table with measures.
+    selected_measure_table = TARGET_MEASURE_TABLE if measure_table_override is None else measure_table_override
+    if selected_measure_table == "__ALL__":
+        measure_tables_list: List[str] = []
+    elif selected_measure_table:
+        measure_tables_list = _normalize_scope_list(selected_measure_table)
+    elif not measures_df.empty and "Table" in measures_df.columns:
+        sorted_m_tables = sorted(
+            {str(t).strip() for t in measures_df["Table"].dropna() if not _is_blank(t)},
+            key=lambda x: x.casefold(),
+        )
+        measure_tables_list = [sorted_m_tables[0]] if sorted_m_tables else []
+    else:
+        measure_tables_list = []
+
+    display_folders_list = (
+        _normalize_scope_list(display_folders_override)
+        if display_folders_override is not None
+        else _normalize_scope_list(TARGET_DISPLAY_FOLDER)
+    )
+    col_tables_list = _normalize_scope_list(TARGET_COLUMN_TABLE)
+
+    col_scope_label = _format_scope_label(col_tables_list)
+    measure_table_label = _format_scope_label(measure_tables_list)
+    display_folder_label = _format_scope_label(display_folders_list)
+
+    ws_name = model.workspace_name or ("Local PBIX" if model.source_type == "pbix" else "Power BI Service")
+    model_name = model.file_name or "SemanticModel"
+    clean_ws = _sanitize_filename_part(ws_name)
+    clean_model = _sanitize_filename_part(model_name)
+    generated_date = datetime.now(IST_TIMEZONE).strftime("%Y-%m-%d")
+    model_cache_key = f"{model.workspace_id}:{model.dataset_id}:{model_name}"
+
+    cached_measure_descriptions, cached_column_descriptions = _load_session_cache(cache_store, model_cache_key)
+
+    excluded_measure_tables_cf = {t.casefold() for t in measure_tables_list}
+
+    if not tables_df.empty and excluded_measure_tables_cf:
+        tables_df = tables_df[
+            ~tables_df["Name"].astype(str).str.strip().str.casefold().isin(excluded_measure_tables_cf)
+        ].copy()
+
+    if not columns_df.empty and excluded_measure_tables_cf:
+        columns_df = columns_df[
+            ~columns_df["Table"].astype(str).str.strip().str.casefold().isin(excluded_measure_tables_cf)
+        ].copy()
+
+    if not columns_df.empty and col_tables_list:
+        allowed_col_tables = {t.casefold() for t in col_tables_list}
+        columns_df = columns_df[
+            columns_df["Table"].astype(str).str.strip().str.casefold().isin(allowed_col_tables)
+        ].copy()
+
+    if not columns_df.empty and EXCLUDE_HIDDEN_COLUMNS and "IsHidden" in columns_df.columns:
+        columns_df = columns_df[
+            columns_df["IsHidden"].astype(str).str.strip().str.lower() != "true"
+        ].copy()
+
+    if not measures_df.empty:
+        measures_df = measures_df[
+            measures_df.apply(lambda r: _matches_measure_scope(r, measure_tables_list, display_folders_list), axis=1)
+        ].copy()
+
+    if not measures_df.empty and EXCLUDE_HIDDEN_MEASURES and "IsHidden" in measures_df.columns:
+        measures_df = measures_df[
+            measures_df["IsHidden"].astype(str).str.strip().str.lower() != "true"
+        ].copy()
+
+    _log(
+        f"Scope ready: {len(tables_df)} tables, {len(columns_df)} columns, "
+        f"{len(measures_df)} measures (Measure table: {measure_table_label})."
+    )
+
+    # --- Column AI Descriptions ---
+    col_generated_map: Dict[Tuple[str, str], str] = {}
+    col_reused_count = 0
+    col_newly_generated_count = 0
+
+    if not columns_df.empty:
+        missing_columns: List[Dict[str, Any]] = []
+        for _, row in columns_df.iterrows():
+            c_table = str(row.get("Table", "")).strip()
+            c_name = str(row["Name"]).strip()
+            c_source = "" if _is_blank(row.get("Source Column")) else str(row.get("Source Column")).strip()
+            c_expr_norm = _normalize_formula(row.get("Expression", ""))
+
+            if USE_NATIVE_MODEL_DESCRIPTIONS and not _is_blank(row.get("Description")):
+                continue
+            if (c_table, c_name, c_source, c_expr_norm) in cached_column_descriptions:
+                col_reused_count += 1
+                continue
+
+            col_payload: Dict[str, Any] = {
+                "table": c_table,
+                "name": c_name,
+                "type": "" if _is_blank(row.get("Type")) else str(row.get("Type")).strip(),
+                "data_type": "" if _is_blank(row.get("DataType")) else str(row.get("DataType")).strip(),
+            }
+            if c_source:
+                col_payload["source_column"] = c_source
+            if c_expr_norm:
+                col_payload["formula"] = c_expr_norm
+            if str(row.get("IsKey", "")).strip().lower() == "true":
+                col_payload["is_key"] = "True"
+            missing_columns.append(col_payload)
+
+        if missing_columns:
+            grouped: Dict[str, List[Dict[str, Any]]] = {}
+            for item in missing_columns:
+                grouped.setdefault(item["table"], []).append(item)
+
+            total_batches = sum(len(chunk_by_budget(cols, COLUMN_PROMPT_TEMPLATE)) for cols in grouped.values())
+            done_batches = 0
+            for table_name, table_cols in grouped.items():
+                for batch in chunk_by_budget(table_cols, COLUMN_PROMPT_TEMPLATE):
+                    done_batches += 1
+                    _log(f"Column AI batch {done_batches}/{total_batches} for '{table_name}' ({len(batch)} cols)...")
+                    batch_res = call_llm_with_auto_split(batch, COLUMN_PROMPT_TEMPLATE, candidates)
+                    for k, v in batch_res.items():
+                        col_generated_map[(table_name, str(k).strip())] = str(v).strip()
+            col_newly_generated_count = len(missing_columns)
+
+        def resolve_col_desc(row: pd.Series) -> str:
+            c_table = str(row.get("Table", "")).strip()
+            c_name = str(row["Name"]).strip()
+            c_source = "" if _is_blank(row.get("Source Column")) else str(row.get("Source Column")).strip()
+            c_expr_norm = _normalize_formula(row.get("Expression", ""))
+
+            if USE_NATIVE_MODEL_DESCRIPTIONS and not _is_blank(row.get("Description")):
+                return str(row.get("Description")).strip()
+            if (c_table, c_name, c_source, c_expr_norm) in cached_column_descriptions:
+                return cached_column_descriptions[(c_table, c_name, c_source, c_expr_norm)]
+            desc = col_generated_map.get((c_table, c_name), "Description not available")
+            if desc and desc != "Description not available":
+                cached_column_descriptions[(c_table, c_name, c_source, c_expr_norm)] = desc
+            return desc
+
+        columns_df["Final Description"] = columns_df.apply(resolve_col_desc, axis=1)
+
+    col_documented_count = 0
+    if not columns_df.empty and "Final Description" in columns_df.columns:
+        col_documented_count = int(
+            (
+                ~columns_df["Final Description"].apply(_is_blank)
+                & (columns_df["Final Description"] != "Description not available")
+            ).sum()
+        )
+
+    # --- Measure AI Descriptions ---
+    generated_map: Dict[str, str] = {}
+    reused_count = 0
+    newly_generated_count = 0
+
+    if not measures_df.empty:
+        missing_measures: List[Dict[str, Any]] = []
+        for _, row in measures_df.iterrows():
+            m_name = str(row["Name"]).strip()
+            m_expr_norm = _normalize_formula(row.get("Expression", ""))
+
+            if USE_NATIVE_MODEL_DESCRIPTIONS and not _is_blank(row.get("Description")):
+                continue
+            if (m_name, m_expr_norm) in cached_measure_descriptions:
+                reused_count += 1
+                continue
+
+            missing_measures.append(
+                {
+                    "table": str(row.get("Table", "")),
+                    "name": m_name,
+                    "formula": m_expr_norm,
+                }
+            )
+
+        if missing_measures:
+            m_batches = chunk_by_budget(missing_measures, MEASURE_PROMPT_TEMPLATE)
+            for idx, batch in enumerate(m_batches, start=1):
+                _log(f"Measure AI batch {idx}/{len(m_batches)} ({len(batch)} measures)...")
+                batch_res = call_llm_with_auto_split(batch, MEASURE_PROMPT_TEMPLATE, candidates)
+                for k, v in batch_res.items():
+                    generated_map[str(k).strip()] = str(v).strip()
+            newly_generated_count = len(missing_measures)
+
+        def resolve_meas_desc(row: pd.Series) -> str:
+            m_name = str(row["Name"]).strip()
+            m_expr_norm = _normalize_formula(row.get("Expression", ""))
+
+            if USE_NATIVE_MODEL_DESCRIPTIONS and not _is_blank(row.get("Description")):
+                return str(row.get("Description")).strip()
+            if (m_name, m_expr_norm) in cached_measure_descriptions:
+                return cached_measure_descriptions[(m_name, m_expr_norm)]
+            desc = generated_map.get(m_name, "Description not available")
+            if desc and desc != "Description not available":
+                cached_measure_descriptions[(m_name, m_expr_norm)] = desc
+            return desc
+
+        measures_df["Final Description"] = measures_df.apply(resolve_meas_desc, axis=1)
+
+    documented_count = 0
+    if not measures_df.empty and "Final Description" in measures_df.columns:
+        documented_count = int(
+            (
+                ~measures_df["Final Description"].apply(_is_blank)
+                & (measures_df["Final Description"] != "Description not available")
+            ).sum()
+        )
+
+    _save_session_cache(cache_store, model_cache_key, cached_measure_descriptions, cached_column_descriptions)
+
+    columns_for_export = columns_df.drop(columns=["Description"], errors="ignore").rename(
+        columns={"Final Description": "Description"}
+    )
+    measures_for_export = measures_df.drop(columns=["Description"], errors="ignore").rename(
+        columns={"Final Description": "Description"}
+    )
+
+    tables_export_df = _select_existing_columns(tables_df, TABLE_KEEP_COLS)
+    columns_export_df = _select_existing_columns(columns_for_export, COLUMN_KEEP_COLS)
+    measures_export_df = _select_existing_columns(measures_for_export, MEASURE_KEEP_COLS)
+    relationships_export_df = _select_existing_columns(relationships_df, RELATIONSHIP_KEEP_COLS)
+
+    output_filename = f"Data_Dictionary_{clean_ws}_{clean_model}_{generated_date}.xlsx"
+    active_prov_names = ", ".join(dict.fromkeys(p for p, _, _ in candidates))
+
+    summary_df = pd.DataFrame(
+        [
+            {"Metric": "Target Workspace", "Value": ws_name},
+            {"Metric": "Semantic Model Name", "Value": model_name},
+            {"Metric": "Output Filename", "Value": output_filename},
+            {"Metric": "Generated On (IST)", "Value": datetime.now(IST_TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")},
+            {"Metric": "Active AI Providers", "Value": active_prov_names},
+            {"Metric": "Use Native Model Descriptions", "Value": str(USE_NATIVE_MODEL_DESCRIPTIONS)},
+            {"Metric": "Column Table Scope", "Value": col_scope_label},
+            {"Metric": "Excluded Measure Table", "Value": measure_table_label},
+            {"Metric": "Exclude Hidden Columns", "Value": str(EXCLUDE_HIDDEN_COLUMNS)},
+            {"Metric": "Measure Table Scope", "Value": measure_table_label},
+            {"Metric": "Display Folder Scope", "Value": display_folder_label},
+            {"Metric": "Exclude Hidden Measures", "Value": str(EXCLUDE_HIDDEN_MEASURES)},
+            {"Metric": "Measure Prompt Hash", "Value": MEASURE_PROMPT_HASH},
+            {"Metric": "Column Prompt Hash", "Value": COLUMN_PROMPT_HASH},
+            {"Metric": "Total Tables", "Value": len(tables_export_df)},
+            {"Metric": "Columns In Scope", "Value": len(columns_export_df)},
+            {"Metric": "Columns Reused From Cache", "Value": col_reused_count},
+            {"Metric": "Columns Newly Generated by AI", "Value": col_newly_generated_count},
+            {"Metric": "Total Columns With Descriptions", "Value": col_documented_count},
+            {"Metric": "Measures In Scope", "Value": len(measures_export_df)},
+            {"Metric": "Measures Reused From Cache", "Value": reused_count},
+            {"Metric": "Measures Newly Generated by AI", "Value": newly_generated_count},
+            {"Metric": "Total Measures With Descriptions", "Value": documented_count},
+            {"Metric": "Total Relationships", "Value": len(relationships_export_df)},
+        ]
+    )
+
+    _log("Formatting 5-sheet Excel workbook...")
+    xlsx_bytes = _render_xlsx_bytes(
+        summary_df=summary_df,
+        tables_export_df=tables_export_df,
+        columns_export_df=columns_export_df,
+        measures_export_df=measures_export_df,
+        relationships_export_df=relationships_export_df,
+    )
+
+    stats = {
+        "output_filename": output_filename,
+        "measure_table": measure_table_label,
+        "tables": int(len(tables_export_df)),
+        "columns": int(len(columns_export_df)),
+        "columns_ai": int(col_newly_generated_count),
+        "columns_reused": int(col_reused_count),
+        "measures": int(len(measures_export_df)),
+        "measures_ai": int(newly_generated_count),
+        "measures_reused": int(reused_count),
+        "relationships": int(len(relationships_export_df)),
+    }
+    return output_filename, xlsx_bytes, stats
