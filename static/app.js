@@ -33,6 +33,7 @@ const els = {
   userMenuBtn: document.getElementById("user-menu-btn"),
   userMenuLabel: document.getElementById("user-menu-label"),
   userMenuDropdown: document.getElementById("user-menu-dropdown"),
+  dictMenuBtn: document.getElementById("dict-menu-btn"),
   pinsCountBadge: document.getElementById("pins-count-badge"),
   logoutBtn: document.getElementById("logout-btn"),
   loginModal: document.getElementById("login-modal"),
@@ -932,6 +933,7 @@ function renderMessages(messages) {
           default_view: msg.default_view || "numbers",
           follow_ups: msg.follow_ups || [],
           fallback_note: msg.fallback_note || "",
+          dictionary_job_id: msg.dictionary_job_id || "",
         },
         idx
       );
@@ -1226,6 +1228,65 @@ function exportHtmlReport(entries, title, filePrefix) {
   URL.revokeObjectURL(url);
 }
 
+function renderDictionaryJobBlock(jobId) {
+  const box = document.createElement("div");
+  box.className = "dict-job-box";
+
+  const statusLine = document.createElement("div");
+  statusLine.className = "history-item-title";
+  statusLine.textContent = "Generating Excel Data Dictionary...";
+
+  const logEl = document.createElement("div");
+  logEl.className = "dict-job-log";
+  logEl.textContent = "Starting...";
+
+  const downloadLink = document.createElement("a");
+  downloadLink.className = "btn btn-primary btn-sm dict-download-btn hidden";
+  downloadLink.textContent = "Download Excel (.xlsx)";
+
+  box.append(statusLine, logEl, downloadLink);
+
+  let stopped = false;
+  const poll = async () => {
+    if (stopped) return;
+    try {
+      const st = await apiJson(`/api/dictionary/status/${encodeURIComponent(jobId)}`);
+      if (Array.isArray(st.logs) && st.logs.length) {
+        logEl.textContent = st.logs.slice(-5).join("\n");
+      }
+      if (st.status === "done") {
+        stopped = true;
+        const s = st.summary || {};
+        statusLine.textContent = `Ready: ${st.filename || "Data Dictionary"}`;
+        logEl.textContent =
+          `Tables: ${s.tables ?? 0} | ` +
+          `Columns: ${s.columns ?? 0} (AI: ${s.columns_ai ?? 0}, Cached: ${s.columns_reused ?? 0}) | ` +
+          `Measures: ${s.measures ?? 0} (AI: ${s.measures_ai ?? 0}, Cached: ${s.measures_reused ?? 0}) | ` +
+          `Relationships: ${s.relationships ?? 0}`;
+        downloadLink.href = st.download_url;
+        downloadLink.setAttribute("download", st.filename || "Data_Dictionary.xlsx");
+        downloadLink.textContent = `Download ${st.filename || "Data_Dictionary.xlsx"}`;
+        downloadLink.classList.remove("hidden");
+        return;
+      }
+      if (st.status === "error") {
+        stopped = true;
+        statusLine.textContent = "Data Dictionary Failed";
+        logEl.textContent = st.error || "Generation failed.";
+        return;
+      }
+      setTimeout(poll, 2000);
+    } catch (err) {
+      stopped = true;
+      statusLine.textContent = "Data Dictionary Status Unavailable";
+      logEl.textContent = err.message || "Could not check job status (session may have reset).";
+    }
+  };
+
+  setTimeout(poll, 400);
+  return box;
+}
+
 function appendAssistantMessage(data, msgIndex, isThinking = false) {
   els.emptyState.classList.add("hidden");
   const div = document.createElement("div");
@@ -1288,6 +1349,10 @@ function appendAssistantMessage(data, msgIndex, isThinking = false) {
       wrap.append(pre, copyBtn);
       details.append(summary, wrap);
       card.appendChild(details);
+    }
+
+    if (data.dictionary_job_id) {
+      card.appendChild(renderDictionaryJobBlock(data.dictionary_job_id));
     }
 
     if (data.fallback_note) {
@@ -1994,6 +2059,40 @@ function resetChatView() {
   els.emptyState.classList.remove("hidden");
 }
 
+els.dictMenuBtn?.addEventListener("click", async () => {
+  closeUserMenu();
+  if (!appState.loadedModel) {
+    openSettingsModal();
+    showFeedback(els.pbixFeedback, "Connect a Power BI model or load a .pbix file first.", false);
+    return;
+  }
+  if (!appState.hasApiKey) {
+    openSettingsModal();
+    showFeedback(els.keyFeedback, "Save an API key for the selected provider first.", false);
+    return;
+  }
+  try {
+    const res = await apiJson("/api/dictionary/start", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    const idx = appState.messageCount;
+    appendAssistantMessage(
+      {
+        answer_text: `Generating AI Data Dictionary for **${appState.loadedModel.file_name}** using your configured model rules.`,
+        dictionary_job_id: res.job_id,
+        isErrorCard: true,
+      },
+      idx
+    );
+    appState.messageCount = idx + 1;
+  } catch (err) {
+    const idx = appState.messageCount;
+    appendAssistantMessage({ answer_text: `Error: ${err.message}`, isErrorCard: true }, idx);
+    appState.messageCount = idx + 1;
+  }
+});
+
 els.clearChatBtn.addEventListener("click", async () => {
   closeUserMenu();
   const res = await apiJson("/api/chat/clear", { method: "POST" }).catch(() => null);
@@ -2070,6 +2169,7 @@ async function submitQuestion(text, editIndex = null) {
       default_view: res.default_view || "numbers",
       follow_ups: res.follow_ups || [],
       fallback_note: res.fallback_note || "",
+      dictionary_job_id: res.dictionary_job_id || "",
     };
     appendAssistantMessage(res, assistantMsgIdx);
     appState.messageCount = assistantMsgIdx + 1;

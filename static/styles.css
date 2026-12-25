@@ -1713,6 +1713,29 @@ tbody tr:nth-child(even) {
   padding: 4px 8px;
 }
 
+.dict-job-box {
+  background: var(--surface-alt);
+  border: var(--border-thin);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dict-job-log {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.dict-download-btn {
+  align-self: flex-start;
+  text-decoration: none;
+  display: inline-block;
+}
+
 @media (max-width: 900px) {
   .app-shell {
     grid-template-columns: 1fr;
