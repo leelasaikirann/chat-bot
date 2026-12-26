@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 import hashlib
 import io
@@ -11,15 +12,13 @@ import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from google import genai
-from google.genai import types
 from openpyxl.styles import Alignment, Font, PatternFill
 import pandas as pd
+import requests
 
 from gemini_analyst import (
+    OPENAI_COMPAT_BASE_URLS,
     _build_model_candidates,
-    _call_openai_compat,
-    _classify_llm_error,
     mark_model_cooldown,
 )
 from pbi_service import (
@@ -43,6 +42,11 @@ DEFAULT_COOLDOWN_SECONDS = 60
 MAX_SINGLE_WAIT_SECONDS = 180
 USE_NATIVE_MODEL_DESCRIPTIONS = False
 DEFAULT_LAKEHOUSE_NAME = "Documentation_Lakehouse"
+GEMINI_CHAT_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+
+_ACTIVE_PROGRESS_CB: ContextVar[Optional[Callable[[str], None]]] = ContextVar(
+    "_ACTIVE_PROGRESS_CB", default=None
+)
 
 # Empty list [] = include ALL remaining tables (excluding the selected Measure Table)
 TARGET_COLUMN_TABLE: List[str] = []
@@ -349,37 +353,52 @@ def chunk_by_budget(
     return batches
 
 
-def _call_single_llm_json(provider: str, api_key: str, model_name: str, prompt: str) -> Dict[str, Any]:
-    if provider == "gemini":
-        client = genai.Client(api_key=api_key)
-        resp = client.models.generate_content(
-            model=model_name,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.3,
-            ),
-        )
-        return parse_llm_json(resp.text or "{}")
+def _chat_url_for_provider(provider: str) -> str:
+    p = provider.strip().lower()
+    if p == "gemini":
+        return GEMINI_CHAT_URL
+    base = OPENAI_COMPAT_BASE_URLS.get(p, "")
+    if not base:
+        raise _LLMHTTPError(400, f"Unsupported provider: {provider}")
+    return f"{base.rstrip('/')}/chat/completions"
 
-    raw = _call_openai_compat(
-        provider=provider,
-        api_key=api_key,
-        model_name=model_name,
-        system_prompt="Return ONLY a valid JSON object matching the requested keys.",
-        user_prompt=prompt,
-        expect_json=True,
-        temperature=0.3,
-    )
-    return parse_llm_json(raw)
+
+def _call_single_llm_json(provider: str, api_key: str, model_name: str, prompt: str) -> Dict[str, Any]:
+    chat_url = _chat_url_for_provider(provider)
+    headers: Dict[str, str] = {"Content-Type": "application/json"}
+    if api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+    if provider == "openrouter":
+        headers["HTTP-Referer"] = "http://127.0.0.1:8000"
+        headers["X-Title"] = "Power BI Local Chatbot"
+
+    payload_dict: Dict[str, Any] = {
+        "model": model_name,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.3,
+    }
+    resp = requests.post(chat_url, headers=headers, json=payload_dict, timeout=60)
+    if resp.status_code != 200:
+        raise _LLMHTTPError(resp.status_code, (resp.text or "")[:250], dict(resp.headers or {}))
+
+    result = json.loads(resp.text)
+    raw_reply = result["choices"][0]["message"]["content"].strip()
+    return parse_llm_json(raw_reply)
 
 
 def invoke_llm_with_fallback(
     prompt: str,
     candidates: List[Tuple[str, str, str]],
     max_cooldown_rounds: int = 15,
+    progress_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """Call LLM candidates matching ai_data_dictionary_generator.py error, disable, and cooldown rules."""
+    log_fn = progress_cb or _ACTIVE_PROGRESS_CB.get()
+
+    def _emit(msg: str) -> None:
+        if log_fn:
+            log_fn(msg)
+
     disabled_models: set[Tuple[str, str]] = set()
     cooldown_until: Dict[Tuple[str, str], float] = {}
     last_error: Optional[str] = None
@@ -412,6 +431,7 @@ def invoke_llm_with_fallback(
                 last_error = f"{prov}/{model} -> {err_preview}"
 
                 if status_code in (401, 403):
+                    _emit(f"Auth error on {prov} (HTTP {status_code}). Disabling {prov} models for this run.")
                     for p_n, _, m_id in candidates:
                         if p_n == prov:
                             disabled_models.add((p_n, m_id))
@@ -421,6 +441,7 @@ def invoke_llm_with_fallback(
                     raise PayloadTooLargeError(err_preview) from exc
 
                 if status_code in (400, 404):
+                    _emit(f"Model {prov}/{model} unavailable (HTTP {status_code}). Disabling model.")
                     disabled_models.add(model_key)
                     continue
 
@@ -428,9 +449,11 @@ def invoke_llm_with_fallback(
                     wait_sec = parse_retry_after_seconds(resp_headers)
                     cooldown_until[model_key] = time.time() + wait_sec
                     mark_model_cooldown(prov, model, wait_sec)
+                    _emit(f"Rate limit on {prov}/{model} (HTTP {status_code}). Cooling down {wait_sec:.0f}s.")
                     continue
 
                 # Unexpected error: try next candidate briefly.
+                _emit(f"Error on {prov}/{model}; trying next model.")
                 time.sleep(2)
                 continue
 
@@ -449,7 +472,8 @@ def invoke_llm_with_fallback(
                 "Daily quota (TPD/RPD) may be exhausted across all active models."
             )
 
-        _ = tried_any_ready
+        status_msg = "All active models on cooldown" if not tried_any_ready else "Waiting for next ready model"
+        _emit(f"{status_msg}. Sleeping {sleep_sec:.1f}s before resuming...")
         time.sleep(sleep_sec)
 
     raise RuntimeError(f"LLM requests exhausted after {max_cooldown_rounds} cooldown rounds. Last error: {last_error}")
@@ -915,9 +939,36 @@ def generate_data_dictionary(
         if progress_cb:
             progress_cb(msg)
 
-    candidates = _build_model_candidates(primary_provider, primary_key, primary_model, fallback_providers)
-    if not candidates:
-        raise ValueError("Configure at least one AI provider API key before generating a data dictionary.")
+    cb_token = _ACTIVE_PROGRESS_CB.set(_log)
+    try:
+        candidates = _build_model_candidates(primary_provider, primary_key, primary_model, fallback_providers)
+        if not candidates:
+            raise ValueError("Configure at least one AI provider API key before generating a data dictionary.")
+        return _generate_data_dictionary_inner(
+            model=model,
+            candidates=candidates,
+            cache_store=cache_store,
+            measure_table_override=measure_table_override,
+            display_folders_override=display_folders_override,
+            column_tables_override=column_tables_override,
+            started_at=started_at,
+            _log=_log,
+        )
+    finally:
+        _ACTIVE_PROGRESS_CB.reset(cb_token)
+
+
+def _generate_data_dictionary_inner(
+    *,
+    model: LoadedModel,
+    candidates: List[Tuple[str, str, str]],
+    cache_store: Optional[Dict[str, Any]],
+    measure_table_override: Optional[str],
+    display_folders_override: Optional[List[str]],
+    column_tables_override: Optional[List[str]],
+    started_at: float,
+    _log: Callable[[str], None],
+) -> Tuple[str, bytes, Dict[str, Any]]:
 
     tables_df, columns_df, measures_df, relationships_df = _fetch_info_view_frames(model, progress_cb=_log)
 

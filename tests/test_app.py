@@ -1404,16 +1404,63 @@ class TestUserIsolationAndPbiService(unittest.TestCase):
                 cache_store={},
             )
         self.assertTrue(fname.startswith("Data_Dictionary_Local_PBIX_SalesModel_"))
-        xl = pd.ExcelFile(io.BytesIO(xlsx_bytes))
+        xl_buf = io.BytesIO(xlsx_bytes)
+        xl = pd.ExcelFile(xl_buf)
         self.assertEqual(xl.sheet_names, ["Model Summary", "Tables", "Columns", "Measures", "Relationships"])
-        summary_df = xl.parse("Model Summary")
+        summary_df = pd.read_excel(io.BytesIO(xlsx_bytes), sheet_name="Model Summary")
         metrics = set(summary_df["Metric"].astype(str).tolist())
         self.assertIn("Columns Reused From Previous Version", metrics)
         self.assertIn("Measures Reused From Previous Version", metrics)
-        self.assertEqual(list(xl.parse("Tables").columns), dd.TABLE_KEEP_COLS)
-        self.assertEqual(list(xl.parse("Columns").columns), dd.COLUMN_KEEP_COLS)
-        self.assertEqual(list(xl.parse("Measures").columns), dd.MEASURE_KEEP_COLS)
-        self.assertEqual(list(xl.parse("Relationships").columns), dd.RELATIONSHIP_KEEP_COLS)
+        self.assertEqual(list(pd.read_excel(io.BytesIO(xlsx_bytes), sheet_name="Tables").columns), dd.TABLE_KEEP_COLS)
+        self.assertEqual(list(pd.read_excel(io.BytesIO(xlsx_bytes), sheet_name="Columns").columns), dd.COLUMN_KEEP_COLS)
+        self.assertEqual(list(pd.read_excel(io.BytesIO(xlsx_bytes), sheet_name="Measures").columns), dd.MEASURE_KEEP_COLS)
+        self.assertEqual(list(pd.read_excel(io.BytesIO(xlsx_bytes), sheet_name="Relationships").columns), dd.RELATIONSHIP_KEEP_COLS)
+
+    def test_retry_after_header_and_progress_logs(self) -> None:
+        import json
+        from unittest.mock import MagicMock, patch
+        import data_dictionary as dd
+
+        resp_429 = MagicMock()
+        resp_429.status_code = 429
+        resp_429.headers = {"Retry-After": "7"}
+        resp_429.text = "rate limit exceeded"
+
+        resp_200 = MagicMock()
+        resp_200.status_code = 200
+        resp_200.headers = {}
+        resp_200.text = json.dumps({"choices": [{"message": {"content": '{"Total Sales": "Sum of sales."}'}}]})
+
+        logs = []
+        sleeps = []
+        clock = [1000.0]
+
+        def fake_time():
+            return clock[0]
+
+        def fake_sleep(sec):
+            sleeps.append(sec)
+            clock[0] += sec
+
+        with (
+            patch("data_dictionary.requests.post", side_effect=[resp_429, resp_200]) as mock_post,
+            patch("data_dictionary.time.time", side_effect=fake_time),
+            patch("data_dictionary.time.sleep", side_effect=fake_sleep),
+        ):
+            res = dd.invoke_llm_with_fallback(
+                "prompt",
+                [("groq", "k1", "openai/gpt-oss-20b")],
+                progress_cb=logs.append,
+            )
+
+        self.assertEqual(res, {"Total Sales": "Sum of sales."})
+        self.assertEqual(mock_post.call_count, 2)
+        self.assertTrue(any("Cooling down 7s" in line for line in logs))
+        self.assertTrue(any("Sleeping" in line for line in logs))
+        self.assertEqual(len(sleeps), 1)
+        # Should sleep ~8s (7s Retry-After + 1s buffer), not the 60s default.
+        self.assertLess(sleeps[0], 15.0)
+        self.assertGreaterEqual(sleeps[0], 6.0)
 
 
 if __name__ == "__main__":
