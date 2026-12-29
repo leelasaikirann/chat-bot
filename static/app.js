@@ -703,12 +703,29 @@ function renderInteractiveChart(container, result, chartCfg, msgIndex) {
   container.appendChild(panel);
 }
 
-function formatTableCell(cell) {
+function isCurrencyColumn(colName) {
+  if (!colName) return false;
+  const lower = String(colName).toLowerCase();
+  if (/(%|pct|percent|ratio|rate|qty|quantity|count|unit|days?|age|score|rank|index|year|month|week|code|\bid\b)/i.test(lower)) {
+    return false;
+  }
+  return /(value|revenue|sales|cost|price|amount|spend|profit|budget|dollar|usd|val\b|\$)/i.test(lower);
+}
+
+function formatTableCell(cell, colName = "") {
   if (cell === null || cell === undefined || cell === "") {
     return { text: "N/A", isNumeric: false, isMuted: true };
   }
   if (typeof cell === "number") {
     if (!Number.isFinite(cell)) return { text: "N/A", isNumeric: false, isMuted: true };
+    if (isCurrencyColumn(colName)) {
+      const sign = cell < 0 ? "-" : "";
+      const absFormatted = Math.abs(cell).toLocaleString("en-US", {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      });
+      return { text: `${sign}$${absFormatted}`, isNumeric: true, isMuted: false };
+    }
     if (Number.isInteger(cell)) {
       return { text: cell.toLocaleString(), isNumeric: true, isMuted: false };
     }
@@ -788,8 +805,8 @@ function renderResultBlock(result, msgIndex, defaultView = "numbers") {
       .map(
         (r) =>
           `<tr>${r
-            .map((cell) => {
-              const fmt = formatTableCell(cell);
+            .map((cell, colIdx) => {
+              const fmt = formatTableCell(cell, result.columns[colIdx]);
               const cls = fmt.isNumeric ? ' class="num-cell"' : fmt.isMuted ? ' class="muted-cell"' : "";
               return `<td${cls}>${escapeHtml(fmt.text)}</td>`;
             })

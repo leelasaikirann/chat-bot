@@ -1261,6 +1261,12 @@ td {
   text-align: left;
   padding: 8px 12px;
   border-bottom: 1.5px solid var(--ink);
+  border-right: 1px solid color-mix(in srgb, var(--ink) 28%, transparent);
+}
+
+th:last-child,
+td:last-child {
+  border-right: none;
 }
 
 td.num-cell {
@@ -1271,14 +1277,6 @@ td.num-cell {
 
 td.muted-cell {
   color: var(--muted);
-}
-  border-right: 1px solid var(--ink);
-  white-space: nowrap;
-}
-
-th:last-child,
-td:last-child {
-  border-right: none;
 }
 
 th {
@@ -1754,7 +1752,6 @@ tbody tr:nth-child(even) {
   .starter-prompts {
     grid-template-columns: 1fr;
   }
-  }
 }
 
 /* Full-Page Login & Side-by-Side Setup Screens */
@@ -1766,6 +1763,12 @@ tbody tr:nth-child(even) {
   align-items: center;
   justify-content: center;
   padding: 28px 20px;
+}
+
+#login-screen {
+  height: 100dvh;
+  overflow: hidden;
+  padding: 16px;
 }
 
 .login-card {
