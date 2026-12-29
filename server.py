@@ -1094,6 +1094,8 @@ def chat(req: ChatRequest, request: Request, response: Response) -> Dict[str, An
 
     try:
         if is_pbi_service:
+            extra_measure_dax = _build_requested_measure_dax_context(question, loaded)
+            effective_glossary = f"{glossary}\n\n{extra_measure_dax}".strip() if extra_measure_dax else glossary
             res = ask_dax_question(
                 api_key=api_key,
                 model_name=model_name,
@@ -1106,7 +1108,7 @@ def chat(req: ChatRequest, request: Request, response: Response) -> Dict[str, An
                     dax,
                 ),
                 history=history_snapshot,
-                glossary=glossary,
+                glossary=effective_glossary,
                 schema_only_privacy=schema_only,
                 provider=provider,
                 fallback_providers=fallback_providers,
@@ -1173,6 +1175,60 @@ def chat(req: ChatRequest, request: Request, response: Response) -> Dict[str, An
         "user_message_index": user_idx,
         "chats": chats,
     }
+
+
+def _build_requested_measure_dax_context(question: str, loaded: Optional[LoadedModel]) -> str:
+    """Attach exact DAX expressions for measures referenced in the user's question."""
+    if loaded is None or loaded.measures_df is None or loaded.measures_df.empty:
+        return ""
+    if "Name" not in loaded.measures_df.columns or "Expression" not in loaded.measures_df.columns:
+        return ""
+
+    q_lower = question.lower()
+    bracketed = [b.strip().lower() for b in re.findall(r"\[([^\]]+)\]", question) if b.strip()]
+    matched_rows: List[Tuple[int, str, str, str]] = []
+    seen_names: set[str] = set()
+
+    for _, row in loaded.measures_df.iterrows():
+        m_name = str(row.get("Name", "")).strip()
+        m_expr = str(row.get("Expression", "")).strip()
+        if not m_name or not m_expr or m_expr.lower() == "nan":
+            continue
+        m_lower = m_name.lower()
+        if m_lower in seen_names:
+            continue
+
+        score = 0
+        if m_lower in bracketed or m_lower in q_lower:
+            score = 100 + len(m_name)
+        else:
+            tokens = [t for t in re.split(r"[^a-z0-9]+", m_lower) if len(t) >= 3]
+            if tokens:
+                hits = sum(1 for t in tokens if re.search(rf"(?<!\w){re.escape(t)}(?!\w)", q_lower))
+                if hits >= 2 and hits == len(tokens):
+                    score = 50 + hits
+
+        if score > 0:
+            tbl = str(row.get("TableName", row.get("Table", ""))).strip()
+            matched_rows.append((score, tbl, m_name, m_expr))
+            seen_names.add(m_lower)
+
+    if not matched_rows:
+        return ""
+
+    matched_rows.sort(key=lambda x: x[0], reverse=True)
+    lines = ["REQUESTED MEASURE DAX EXPRESSIONS (use these exact formulas to answer):"]
+    total_chars = 0
+    for _, tbl, m_name, m_expr in matched_rows[:6]:
+        snippet = m_expr if len(m_expr) <= 1200 else (m_expr[:1200] + " ... [truncated]")
+        prefix = f"[{m_name}]" + (f" (table: {tbl})" if tbl else "")
+        entry = f"- {prefix}: {snippet}"
+        if total_chars + len(entry) > 4000:
+            break
+        lines.append(entry)
+        total_chars += len(entry)
+
+    return "\n".join(lines) if len(lines) > 1 else ""
 
 
 def _is_data_dictionary_request(question: str) -> bool:
