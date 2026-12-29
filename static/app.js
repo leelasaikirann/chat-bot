@@ -14,6 +14,7 @@ const els = {
   settingsModal: document.getElementById("setup-screen"),
   setupLogoutBtn: document.getElementById("setup-logout-btn"),
   setupReadinessText: document.getElementById("setup-readiness-text"),
+  setupReadinessSpinner: document.getElementById("setup-readiness-spinner"),
   closeSettingsBtn: null,
   doneSettingsBtn: document.getElementById("done-settings-btn"),
   providerSelect: document.getElementById("provider-select"),
@@ -60,6 +61,7 @@ const els = {
   pbiClientInput: document.getElementById("pbi-client-input"),
   pbiSecretInput: document.getElementById("pbi-secret-input"),
   pbiLoadWorkspacesBtn: document.getElementById("pbi-load-workspaces-btn"),
+  pbiCredsLoadBtn: document.getElementById("pbi-creds-load-btn"),
   pbiPickerBox: document.getElementById("pbi-picker-box"),
   pbiWorkspaceSelect: document.getElementById("pbi-workspace-select"),
   pbiDatasetSelect: document.getElementById("pbi-dataset-select"),
@@ -99,9 +101,9 @@ const els = {
 };
 
 const PROVIDER_HINTS = {
-  groq: "Free key (no card): console.groq.com/keys",
-  openrouter: "Free key (no card): openrouter.ai/keys",
-  gemini: "Free tier (use hydrogen/flash): aistudio.google.com/apikey",
+  groq: '<a class="hint-link" href="https://console.groq.com/keys" target="_blank" rel="noopener noreferrer">Get a free API key ↗</a>',
+  openrouter: '<a class="hint-link" href="https://openrouter.ai/keys" target="_blank" rel="noopener noreferrer">Get a free API key ↗</a>',
+  gemini: '<a class="hint-link" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Get a free API key ↗</a>',
   ollama: "Runs locally via Ollama (no API key needed)",
 };
 
@@ -112,6 +114,7 @@ let appState = {
   providers: {},
   hasApiKey: false,
   loadedModel: null,
+  connectingModelName: "",
   activeChatId: "",
   messageCount: 0,
   currentMessages: [],
@@ -235,8 +238,7 @@ function setKeyUi(hasKey, maskedKey, requiresKey = true) {
   }
   els.changeKeyBtn.classList.remove("hidden");
   if (hasKey) {
-    els.savedKeyText.innerHTML = `Saved in .env (<strong id="masked-key-label">${escapeHtml(maskedKey)}</strong>)`;
-    els.maskedKeyLabel = document.getElementById("masked-key-label");
+    els.savedKeyText.textContent = "API key configured";
     els.keySavedView.classList.remove("hidden");
     els.keyEditView.classList.add("hidden");
     els.cancelKeyBtn.classList.remove("hidden");
@@ -251,7 +253,7 @@ function setKeyUi(hasKey, maskedKey, requiresKey = true) {
 function applyProviderUi(provider, selectedModel = null) {
   appState.provider = provider;
   els.providerSelect.value = provider;
-  els.providerHint.textContent = PROVIDER_HINTS[provider] || "";
+  els.providerHint.innerHTML = PROVIDER_HINTS[provider] || "";
   const pInfo = appState.providers[provider] || {
     requires_key: true,
     has_key: false,
@@ -394,12 +396,17 @@ function renderLoadedModel(model) {
 
 function updateComposerState() {
   const ready = Boolean(appState.loadedModel) && !appState.busy;
-  const setupReady = Boolean(appState.hasApiKey) && Boolean(appState.loadedModel);
+  const setupReady = Boolean(appState.hasApiKey) && Boolean(appState.loadedModel) && !appState.connectingModelName;
   if (els.doneSettingsBtn) {
     els.doneSettingsBtn.disabled = !setupReady;
   }
+  if (els.setupReadinessSpinner) {
+    els.setupReadinessSpinner.classList.toggle("hidden", !appState.connectingModelName);
+  }
   if (els.setupReadinessText) {
-    if (setupReady) {
+    if (appState.connectingModelName) {
+      els.setupReadinessText.textContent = `Reading schema for ${appState.connectingModelName}...`;
+    } else if (setupReady) {
       els.setupReadinessText.textContent = `Ready to chat with ${appState.loadedModel.file_name}.`;
     } else if (!appState.hasApiKey && !appState.loadedModel) {
       els.setupReadinessText.textContent = "Save an API key and connect a Power BI model to continue.";
@@ -1645,6 +1652,9 @@ async function loadInitialApp() {
   updatePinsButton();
   await refreshPbiConfigUi();
   selectSourceTab("pbi");
+  if (appState.pbiConfigured && !appState.pbiOverride) {
+    loadPbiWorkspaces({ silent: true }).catch(() => {});
+  }
   await tryAutoConnectFromUrl(status);
   // Show the full-page side-by-side setup screen right after login / initial load.
   openSettingsModal();
@@ -1952,10 +1962,16 @@ async function loadDatasetsForWorkspace(workspaceId) {
   });
 }
 
-els.pbiLoadWorkspacesBtn?.addEventListener("click", async () => {
-  hideFeedback(els.pbixFeedback);
-  els.pbiLoadWorkspacesBtn.disabled = true;
-  els.pbiLoadWorkspacesBtn.textContent = "Connecting...";
+async function loadPbiWorkspaces({ silent = false } = {}) {
+  if (!silent) hideFeedback(els.pbixFeedback);
+  if (els.pbiLoadWorkspacesBtn) {
+    els.pbiLoadWorkspacesBtn.disabled = true;
+    els.pbiLoadWorkspacesBtn.textContent = "Loading...";
+  }
+  if (els.pbiCredsLoadBtn) {
+    els.pbiCredsLoadBtn.disabled = true;
+    els.pbiCredsLoadBtn.textContent = "Connecting...";
+  }
   try {
     const res = await apiJson("/api/pbi/workspaces", {
       method: "POST",
@@ -1968,12 +1984,15 @@ els.pbiLoadWorkspacesBtn?.addEventListener("click", async () => {
     const workspaces = res.workspaces || [];
     els.pbiWorkspaceSelect.innerHTML = "";
     if (!workspaces.length) {
-      els.pbiPickerBox?.classList.add("hidden");
-      showFeedback(
-        els.pbixFeedback,
-        "Connected, but no workspaces found. Add your Azure App (Service Principal) as a Member or Viewer to a Power BI workspace.",
-        false
-      );
+      els.pbiPickerBox?.classList.remove("hidden");
+      els.pbiWorkspaceSelect.innerHTML = "<option value=''>No workspaces found</option>";
+      if (!silent) {
+        showFeedback(
+          els.pbixFeedback,
+          "Connected, but no workspaces found. Add your Azure App (Service Principal) as a Member or Viewer to a Power BI workspace.",
+          false
+        );
+      }
       return;
     }
     workspaces.forEach((ws) => {
@@ -1984,14 +2003,25 @@ els.pbiLoadWorkspacesBtn?.addEventListener("click", async () => {
     });
     els.pbiPickerBox?.classList.remove("hidden");
     await loadDatasetsForWorkspace(workspaces[0].id);
-    showFeedback(els.pbixFeedback, `Found ${workspaces.length} workspace(s). Pick a semantic model and click Connect.`, true);
+    if (!silent) {
+      showFeedback(els.pbixFeedback, `Found ${workspaces.length} workspace(s). Pick a semantic model and click Connect.`, true);
+    }
   } catch (err) {
-    showFeedback(els.pbixFeedback, err.message, false);
+    if (!silent) showFeedback(els.pbixFeedback, err.message, false);
   } finally {
-    els.pbiLoadWorkspacesBtn.disabled = false;
-    els.pbiLoadWorkspacesBtn.textContent = "Load Workspaces";
+    if (els.pbiLoadWorkspacesBtn) {
+      els.pbiLoadWorkspacesBtn.disabled = false;
+      els.pbiLoadWorkspacesBtn.textContent = "Refresh";
+    }
+    if (els.pbiCredsLoadBtn) {
+      els.pbiCredsLoadBtn.disabled = false;
+      els.pbiCredsLoadBtn.textContent = "Load workspaces";
+    }
   }
-});
+}
+
+els.pbiLoadWorkspacesBtn?.addEventListener("click", () => loadPbiWorkspaces({ silent: false }));
+els.pbiCredsLoadBtn?.addEventListener("click", () => loadPbiWorkspaces({ silent: false }));
 
 els.pbiWorkspaceSelect?.addEventListener("change", async () => {
   hideFeedback(els.pbixFeedback);
@@ -2013,6 +2043,8 @@ els.pbiConnectBtn?.addEventListener("click", async () => {
   }
   els.pbiConnectBtn.disabled = true;
   els.pbiConnectBtn.textContent = "Reading schema...";
+  appState.connectingModelName = dsOpt.textContent || "semantic model";
+  updateComposerState();
   hideFeedback(els.pbixFeedback);
   try {
     const data = await apiJson("/api/pbi/connect", {
@@ -2027,15 +2059,20 @@ els.pbiConnectBtn?.addEventListener("click", async () => {
         client_secret: els.pbiSecretInput?.value.trim() || "",
       }),
     });
+    appState.connectingModelName = "";
     renderLoadedModel(data.loaded_model);
     renderChatHistory(data.chats || [], data.active_chat_id);
     renderMessages(data.active_messages || []);
     showFeedback(els.pbixFeedback, `Connected to ${data.loaded_model.file_name}.`, true);
   } catch (err) {
+    appState.connectingModelName = "";
+    updateComposerState();
     showFeedback(els.pbixFeedback, err.message, false);
   } finally {
+    appState.connectingModelName = "";
     els.pbiConnectBtn.disabled = false;
-    els.pbiConnectBtn.textContent = "Connect Semantic Model";
+    els.pbiConnectBtn.textContent = "Connect semantic model";
+    updateComposerState();
   }
 });
 

@@ -163,7 +163,7 @@ class QueryPlan(BaseModel):
     )
     follow_ups: List[str] = Field(
         default_factory=list,
-        description="2 or 3 short, specific follow-up questions the user might ask next using this schema.",
+        description="2 or 3 short clickable user prompts written from the user's point of view (for example, 'Show total inventory value by plant'). Never ask the user 'Would you like...' or 'Do you want...'.",
     )
 
 
@@ -427,7 +427,7 @@ Respond ONLY with a valid JSON object matching these keys:
     "series_col": "optional grouping column name or empty string",
     "title": "short chart title"
   }},
-  "follow_ups": ["2 or 3 short follow-up questions based on the schema"]
+  "follow_ups": ["2 or 3 short clickable prompts written AS the user asking the chatbot (never 'Would you like...' or 'Do you want...')"]
 }}
 """
     if planner_mode == "dax":
@@ -443,7 +443,7 @@ Respond ONLY with a valid JSON object matching these keys:
 5. NEVER use `INFO.*`, `INFO.VIEW.*`, `$SYSTEM`, or DMV functions because the executeQueries REST API blocks them.
 6. If the question is purely about model metadata (for example, listing tables, columns, display folders, or DAX measures), set `needs_code=false`, leave `python_code=""`, and answer directly from the schema above in `explanation`.
 7. Whenever the DAX query will return 2 or more rows with at least one numeric column, populate `chart` with the best matching `chart_type`, `x_col`, `y_col`, and `title` using the clean output column names (for example `"Region"`, `"Total Revenue"` without table prefixes).
-8. Always suggest 2 or 3 short, specific follow-up questions in `follow_ups` using only real tables/columns/measures from the schema above (never include raw data values).
+8. Always suggest 2 or 3 short, specific clickable prompts in `follow_ups` using only real tables/columns/measures from the schema above (never include raw data values). Write every item FROM the user TO the chatbot as an action or question (example: "Show total inventory value by plant", "Compare quantity on hand with inventory value by category"). Never write bot-to-user questions like "Would you like...", "Do you want...", "Do you need...", or "Which ... would you like...".
 {json_block}"""
 
     return f"""You are a data analyst assistant answering questions about a Power BI model loaded into Python as a dictionary of Pandas DataFrames named `tables`.
@@ -460,7 +460,7 @@ Respond ONLY with a valid JSON object matching these keys:
 7. If the user asks about DAX measures listed above, replicate that measure's calculation logic accurately in Pandas using the model relationships.
 8. If the question is purely about the model structure (for example, listing tables or measures), set `needs_code=false` and answer directly in `explanation`.
 9. Whenever `result` will be a table with 2 or more rows and at least one numeric column, populate `chart` with the best matching `chart_type`, `x_col`, `y_col`, and `title` (use `line` or `area` for time trends, `pie` for shares of 8 or fewer items, `scatter` for two numeric metrics, `bar` for category comparisons).
-10. Always suggest 2 or 3 short, specific follow-up questions in `follow_ups` using only real tables/columns/measures from the schema above (never include raw data values).
+10. Always suggest 2 or 3 short, specific clickable prompts in `follow_ups` using only real tables/columns/measures from the schema above (never include raw data values). Write every item FROM the user TO the chatbot as an action or question (example: "Show total sales by region", "List top 10 products by profit"). Never write bot-to-user questions like "Would you like...", "Do you want...", "Do you need...", or "Which ... would you like...".
 {json_block}"""
 
 
@@ -602,6 +602,27 @@ def _generate_summary(
         temperature=0.2,
     )
     return raw.strip()
+
+
+_BOT_TO_USER_RE = re.compile(
+    r"^\s*(would you like|do you want|do you need|what .* would you|which .* would you|should i|can i help|let me know if|please specify)",
+    flags=re.IGNORECASE,
+)
+
+
+def _clean_follow_ups(items: Optional[List[str]]) -> List[str]:
+    """Keep up to 3 short user-clickable prompts and drop bot-to-user questions."""
+    cleaned: List[str] = []
+    for raw in items or []:
+        text = str(raw).strip()
+        if not text:
+            continue
+        if _BOT_TO_USER_RE.search(text):
+            continue
+        cleaned.append(text)
+        if len(cleaned) >= 3:
+            break
+    return cleaned
 
 
 def _fit_schema_prompt(
@@ -832,7 +853,7 @@ def _run_planned_query(
             planner_mode=planner_mode,
         ),
     )
-    clean_follow_ups = [str(q).strip() for q in (plan.follow_ups or []) if str(q).strip()][:3]
+    clean_follow_ups = _clean_follow_ups(plan.follow_ups)
 
     def _fallback_note(final_prov: str, final_mod: str) -> str:
         if (final_prov, final_mod) == (provider, model_name):
@@ -893,7 +914,7 @@ def _run_planned_query(
             )
             code = plan.python_code.strip()
 
-    clean_follow_ups = [str(q).strip() for q in (plan.follow_ups or []) if str(q).strip()][:3]
+    clean_follow_ups = _clean_follow_ups(plan.follow_ups)
 
     if schema_only_privacy:
         return AnalysisResult(

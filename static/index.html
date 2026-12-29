@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;700&family=Space+Mono:wght@400;700&family=Syne:wght@700;800&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=19" />
+  <link rel="stylesheet" href="/static/styles.css?v=20" />
 </head>
 <body>
   <!-- Full-Page Login Screen (shown only when APP_PASSWORD is set and not signed in) -->
@@ -160,12 +160,12 @@
           </div>
 
           <div id="tab-pbi" class="tab-pane active">
-            <div id="pbi-env-banner" class="stack-sm hidden">
-              <div class="status-pill status-ok">
+            <div id="pbi-env-banner" class="status-pill status-ok status-pill-split hidden">
+              <div class="status-pill-main">
                 <span class="dot"></span>
-                <span>Using server Azure credentials (<strong id="pbi-masked-client"></strong>)</span>
+                <span>Azure credentials active</span>
               </div>
-              <button id="pbi-override-btn" type="button" class="btn btn-secondary btn-sm">Use different Azure app</button>
+              <button id="pbi-override-btn" type="button" class="btn-link-inline">Use different app</button>
             </div>
 
             <div id="pbi-creds-box" class="stack-sm">
@@ -175,20 +175,24 @@
               <input id="pbi-client-input" type="text" placeholder="Application (client) ID..." autocomplete="off" />
               <label class="field-label" for="pbi-secret-input">Client Secret</label>
               <input id="pbi-secret-input" type="password" placeholder="Client secret value..." autocomplete="off" />
+              <button id="pbi-creds-load-btn" type="button" class="btn btn-secondary full-width">Load workspaces</button>
             </div>
-
-            <button id="pbi-load-workspaces-btn" type="button" class="btn btn-secondary full-width">Load Workspaces</button>
 
             <div id="pbi-picker-box" class="stack-sm hidden">
               <label class="field-label" for="pbi-workspace-select">Workspace</label>
-              <div class="select-wrap">
-                <select id="pbi-workspace-select"></select>
+              <div class="inline-group">
+                <div class="select-wrap flex-1">
+                  <select id="pbi-workspace-select"></select>
+                </div>
+                <button id="pbi-load-workspaces-btn" type="button" class="btn btn-secondary btn-sm" title="Reload workspaces">
+                  Refresh
+                </button>
               </div>
               <label class="field-label" for="pbi-dataset-select">Semantic Model</label>
               <div class="select-wrap">
                 <select id="pbi-dataset-select"></select>
               </div>
-              <button id="pbi-connect-btn" type="button" class="btn btn-primary full-width">Connect Semantic Model</button>
+              <button id="pbi-connect-btn" type="button" class="btn btn-primary full-width">Connect semantic model</button>
             </div>
           </div>
 
@@ -221,8 +225,11 @@
       </div>
 
       <div class="setup-footer">
-        <span id="setup-readiness-text" class="muted">Save an API key and connect a Power BI model to continue.</span>
-        <button id="done-settings-btn" type="button" class="btn btn-primary" disabled>Continue to Chat</button>
+        <div class="setup-readiness-wrap">
+          <span id="setup-readiness-spinner" class="setup-spinner hidden" aria-hidden="true"></span>
+          <span id="setup-readiness-text" class="muted">Save an API key and connect a Power BI model to continue.</span>
+        </div>
+        <button id="done-settings-btn" type="button" class="btn btn-primary" disabled>Continue to chat</button>
       </div>
     </div>
   </div>
@@ -413,6 +420,6 @@
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
-  <script src="/static/app.js?v=19"></script>
+  <script src="/static/app.js?v=20"></script>
 </body>
 </html>
