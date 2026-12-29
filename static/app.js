@@ -11,8 +11,10 @@ const els = {
   emptyOpenSettingsBtn: document.getElementById("empty-open-settings-btn"),
   emptySetupActions: document.getElementById("empty-setup-actions"),
   emptyStateSubtitle: document.getElementById("empty-state-subtitle"),
-  settingsModal: document.getElementById("settings-modal"),
-  closeSettingsBtn: document.getElementById("close-settings-btn"),
+  settingsModal: document.getElementById("setup-screen"),
+  setupLogoutBtn: document.getElementById("setup-logout-btn"),
+  setupReadinessText: document.getElementById("setup-readiness-text"),
+  closeSettingsBtn: null,
   doneSettingsBtn: document.getElementById("done-settings-btn"),
   providerSelect: document.getElementById("provider-select"),
   providerHint: document.getElementById("provider-hint"),
@@ -36,7 +38,7 @@ const els = {
   dictMenuBtn: document.getElementById("dict-menu-btn"),
   pinsCountBadge: document.getElementById("pins-count-badge"),
   logoutBtn: document.getElementById("logout-btn"),
-  loginModal: document.getElementById("login-modal"),
+  loginModal: document.getElementById("login-screen"),
   loginForm: document.getElementById("login-form"),
   loginUsernameRow: document.getElementById("login-username-row"),
   loginUsernameInput: document.getElementById("login-username-input"),
@@ -299,11 +301,17 @@ const PROVIDER_LABELS = {
 };
 
 function openSettingsModal() {
+  els.loginModal?.classList.add("hidden");
+  els.appShell?.classList.add("hidden");
   els.settingsModal?.classList.remove("hidden");
+  updateComposerState();
 }
 
 function closeSettingsModal() {
   els.settingsModal?.classList.add("hidden");
+  if (els.loginModal?.classList.contains("hidden")) {
+    els.appShell?.classList.remove("hidden");
+  }
 }
 
 function updateSidebarStatus() {
@@ -386,6 +394,21 @@ function renderLoadedModel(model) {
 
 function updateComposerState() {
   const ready = Boolean(appState.loadedModel) && !appState.busy;
+  const setupReady = Boolean(appState.hasApiKey) && Boolean(appState.loadedModel);
+  if (els.doneSettingsBtn) {
+    els.doneSettingsBtn.disabled = !setupReady;
+  }
+  if (els.setupReadinessText) {
+    if (setupReady) {
+      els.setupReadinessText.textContent = `Ready to chat with ${appState.loadedModel.file_name}.`;
+    } else if (!appState.hasApiKey && !appState.loadedModel) {
+      els.setupReadinessText.textContent = "Save an API key and connect a Power BI model to continue.";
+    } else if (!appState.hasApiKey) {
+      els.setupReadinessText.textContent = "Save an API key to continue.";
+    } else {
+      els.setupReadinessText.textContent = "Connect a Power BI model or upload a .pbix file to continue.";
+    }
+  }
   els.questionInput.disabled = !ready;
   els.sendBtn.disabled = !ready || !els.questionInput.value.trim();
   if (!appState.loadedModel) {
@@ -1477,6 +1500,8 @@ function showLoginModal() {
       ? "Enter your username..."
       : "Your name (optional)...";
   }
+  els.appShell?.classList.add("hidden");
+  els.settingsModal?.classList.add("hidden");
   els.loginModal?.classList.remove("hidden");
   setTimeout(() => {
     if (els.loginUsernameInput) {
@@ -1536,6 +1561,9 @@ function applyCloudModeUi(cloudMode, authRequired) {
   if (els.logoutBtn) {
     els.logoutBtn.classList.toggle("hidden", !authRequired);
   }
+  if (els.setupLogoutBtn) {
+    els.setupLogoutBtn.classList.toggle("hidden", !authRequired);
+  }
   if (!cloudMode) return;
 
   els.stopServerBtn?.classList.add("hidden");
@@ -1591,18 +1619,18 @@ async function loadInitialApp() {
     r.checked = r.value === status.privacy_mode;
   });
   updatePrivacyHeader(status.privacy_mode);
-  els.glossaryInput.value = status.glossary || "";
-  els.pbixPathInput.value = status.last_pbix_path || "";
-  els.onDiskCheckbox.checked = Boolean(status.on_disk);
+  if (els.glossaryInput) els.glossaryInput.value = "";
+  if (els.pbixPathInput) els.pbixPathInput.value = "";
+  if (els.onDiskCheckbox) els.onDiskCheckbox.checked = false;
   renderLoadedModel(status.loaded_model);
   renderChatHistory(status.chats || [], status.active_chat_id);
   renderMessages(status.active_messages || []);
   updatePinsButton();
   await refreshPbiConfigUi();
-  if (status.pbi_configured && !status.loaded_model) {
-    selectSourceTab("pbi");
-  }
+  selectSourceTab("pbi");
   await tryAutoConnectFromUrl(status);
+  // Show the full-page side-by-side setup screen right after login / initial load.
+  openSettingsModal();
   // Refresh active models silently so inactive/retired models are filtered out.
   if (appState.hasApiKey) {
     apiJson(`/api/settings/refresh-models?provider=${encodeURIComponent(appState.provider)}`, {
@@ -1661,16 +1689,19 @@ els.loginForm?.addEventListener("submit", async (e) => {
     showFeedback(els.loginFeedback, err.message, false);
   } finally {
     els.loginSubmitBtn.disabled = false;
-    els.loginSubmitBtn.textContent = "Unlock Chatbot";
+    els.loginSubmitBtn.textContent = "Sign In";
   }
 });
 
-els.logoutBtn?.addEventListener("click", async () => {
+async function handleLogout() {
   closeUserMenu();
   await apiJson("/api/auth/logout", { method: "POST" }).catch(() => {});
   resetWorkspaceToBlank();
   showLoginModal();
-});
+}
+
+els.logoutBtn?.addEventListener("click", handleLogout);
+els.setupLogoutBtn?.addEventListener("click", handleLogout);
 
 function closeUserMenu() {
   els.userMenuDropdown?.classList.add("hidden");
@@ -1866,15 +1897,15 @@ async function savePreferences() {
       provider: els.providerSelect.value,
       model_name: els.modelSelect.value,
       privacy_mode: privacy,
-      glossary: els.glossaryInput.value,
-      on_disk: els.onDiskCheckbox.checked,
+      glossary: "",
+      on_disk: false,
     }),
   }).catch(() => {});
 }
 
 els.modelSelect.addEventListener("change", savePreferences);
 els.privacyRadios.forEach((r) => r.addEventListener("change", savePreferences));
-els.glossaryInput.addEventListener("blur", savePreferences);
+els.glossaryInput?.addEventListener("blur", savePreferences);
 
 els.tabBtns.forEach((btn) => {
   btn.addEventListener("click", () => selectSourceTab(btn.dataset.tab));
@@ -2024,7 +2055,7 @@ els.uploadPbixBtn.addEventListener("click", async () => {
   try {
     const formData = new FormData();
     formData.append("file", file);
-    formData.append("on_disk", String(els.onDiskCheckbox.checked));
+    formData.append("on_disk", "false");
     const resp = await fetch("/api/pbix/upload", { method: "POST", body: formData });
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.detail || "Upload failed");
@@ -2040,8 +2071,8 @@ els.uploadPbixBtn.addEventListener("click", async () => {
   }
 });
 
-els.loadPathBtn.addEventListener("click", async () => {
-  const path = els.pbixPathInput.value.trim();
+els.loadPathBtn?.addEventListener("click", async () => {
+  const path = els.pbixPathInput?.value.trim() || "";
   if (!path) {
     showFeedback(els.pbixFeedback, "Enter a .pbix file path.", false);
     return;
@@ -2052,7 +2083,7 @@ els.loadPathBtn.addEventListener("click", async () => {
   try {
     const data = await apiJson("/api/pbix/load-path", {
       method: "POST",
-      body: JSON.stringify({ file_path: path, on_disk: els.onDiskCheckbox.checked }),
+      body: JSON.stringify({ file_path: path, on_disk: false }),
     });
     renderLoadedModel(data.loaded_model);
     renderChatHistory(data.chats || [], data.active_chat_id);
@@ -2170,7 +2201,7 @@ async function submitQuestion(text, editIndex = null) {
         provider: els.providerSelect.value,
         model_name: els.modelSelect.value,
         privacy_mode: privacy,
-        glossary: els.glossaryInput.value,
+        glossary: "",
         edit_index: editIndex,
       }),
     });

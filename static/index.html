@@ -8,10 +8,226 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;700&family=Space+Mono:wght@400;700&family=Syne:wght@700;800&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=16" />
+  <link rel="stylesheet" href="/static/styles.css?v=17" />
 </head>
 <body>
-  <div id="app-shell" class="app-shell">
+  <!-- Full-Page Login Screen (shown only when APP_PASSWORD is set and not signed in) -->
+  <div id="login-screen" class="fullpage-screen hidden" role="main" aria-labelledby="login-modal-title">
+    <div class="login-card">
+      <div class="login-card-header">
+        <div class="brand-badge">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+            <rect x="3" y="12" width="4" height="9" rx="1"></rect>
+            <rect x="10" y="7" width="4" height="14" rx="1"></rect>
+            <rect x="17" y="3" width="4" height="18" rx="1"></rect>
+          </svg>
+        </div>
+        <div>
+          <h1 id="login-modal-title">Power BI Chatbot</h1>
+          <p id="login-modal-subtitle" class="modal-subtitle">Sign in to open your private Power BI workspace</p>
+        </div>
+      </div>
+      <form id="login-form" class="login-card-body">
+        <div id="login-username-row" class="stack-sm">
+          <label class="field-label" for="login-username-input">Username</label>
+          <input
+            id="login-username-input"
+            type="text"
+            placeholder="Enter username..."
+            autocomplete="username"
+          />
+        </div>
+        <div class="stack-sm">
+          <label class="field-label" for="login-password-input">Password</label>
+          <input
+            id="login-password-input"
+            type="password"
+            placeholder="Enter password..."
+            autocomplete="current-password"
+          />
+        </div>
+        <div id="login-feedback" class="feedback hidden"></div>
+        <button id="login-submit-btn" type="submit" class="btn btn-primary full-width">Sign In</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Full-Page Side-by-Side Setup Screen (shown right after login and via Settings) -->
+  <div id="setup-screen" class="fullpage-screen setup-screen hidden" role="region" aria-labelledby="setup-screen-title">
+    <div class="setup-container">
+      <div class="setup-header">
+        <div class="brand">
+          <div class="brand-badge">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+              <rect x="3" y="12" width="4" height="9" rx="1"></rect>
+              <rect x="10" y="7" width="4" height="14" rx="1"></rect>
+              <rect x="17" y="3" width="4" height="18" rx="1"></rect>
+            </svg>
+          </div>
+          <div>
+            <h2 id="setup-screen-title">Workspace Setup</h2>
+            <p class="modal-subtitle">Configure your AI provider, privacy mode, and Power BI model side by side</p>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button id="setup-logout-btn" type="button" class="btn btn-secondary btn-sm hidden">Logout</button>
+        </div>
+      </div>
+
+      <div class="setup-grid">
+        <section class="panel">
+          <div class="panel-title">
+            <span class="step-num">1</span> AI Provider &amp; Key
+          </div>
+          <label class="field-label" for="provider-select">Provider</label>
+          <div class="select-wrap">
+            <select id="provider-select">
+              <option value="groq">Groq (Free, No Card, Fast)</option>
+              <option value="openrouter">OpenRouter (:free, No Card)</option>
+              <option value="gemini">Google Gemini (Free Tier)</option>
+              <option value="ollama">Local Ollama (Offline, Free)</option>
+            </select>
+          </div>
+          <div id="provider-hint" class="muted hint-text"></div>
+
+          <div id="key-saved-view" class="hidden stack-sm">
+            <div class="status-pill status-ok">
+              <span class="dot"></span>
+              <span id="saved-key-text">Saved in .env (<strong id="masked-key-label"></strong>)</span>
+            </div>
+            <button id="change-key-btn" type="button" class="btn btn-secondary btn-sm">Change API Key</button>
+          </div>
+
+          <div id="key-edit-view" class="stack-sm">
+            <input
+              id="api-key-input"
+              type="password"
+              placeholder="Paste API key..."
+              autocomplete="off"
+            />
+            <label id="save-env-row" class="checkbox-row">
+              <input id="save-env-checkbox" type="checkbox" checked />
+              <span>Remember in local .env file</span>
+            </label>
+            <div class="btn-row">
+              <button id="save-key-btn" type="button" class="btn btn-primary">Save &amp; Connect</button>
+              <button id="cancel-key-btn" type="button" class="btn btn-secondary hidden">Cancel</button>
+            </div>
+          </div>
+          <div id="key-feedback" class="feedback hidden"></div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-title">
+            <span class="step-num">2</span> Model &amp; Privacy
+          </div>
+          <label class="field-label" for="model-select">Model</label>
+          <div class="inline-group">
+            <div class="select-wrap flex-1">
+              <select id="model-select"></select>
+            </div>
+            <button id="refresh-models-btn" type="button" class="btn btn-secondary btn-sm" title="Refresh models">
+              Refresh
+            </button>
+          </div>
+
+          <label class="field-label">Data privacy mode</label>
+          <div class="radio-stack">
+            <label class="radio-card">
+              <input type="radio" name="privacy_mode" value="schema_only" checked />
+              <div>
+                <div class="radio-title">Private mode (Schema-only to AI)</div>
+                <div class="radio-desc">Queries still return real numbers, without sending raw data rows to AI</div>
+              </div>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="privacy_mode" value="full_summary" />
+              <div>
+                <div class="radio-title">Full summary</div>
+                <div class="radio-desc">Send query result to AI</div>
+              </div>
+            </label>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-title">
+            <span class="step-num">3</span> Power BI Model
+          </div>
+          <div class="tab-bar">
+            <button type="button" class="tab-btn active" data-tab="pbi">Power BI Service</button>
+            <button type="button" class="tab-btn" data-tab="upload">Upload .pbix</button>
+          </div>
+
+          <div id="tab-pbi" class="tab-pane active">
+            <div id="pbi-env-banner" class="stack-sm hidden">
+              <div class="status-pill status-ok">
+                <span class="dot"></span>
+                <span>Using server Azure credentials (<strong id="pbi-masked-client"></strong>)</span>
+              </div>
+              <button id="pbi-override-btn" type="button" class="btn btn-secondary btn-sm">Use different Azure app</button>
+            </div>
+
+            <div id="pbi-creds-box" class="stack-sm">
+              <label class="field-label" for="pbi-tenant-input">Tenant ID</label>
+              <input id="pbi-tenant-input" type="text" placeholder="Directory (tenant) ID..." autocomplete="off" />
+              <label class="field-label" for="pbi-client-input">Client ID</label>
+              <input id="pbi-client-input" type="text" placeholder="Application (client) ID..." autocomplete="off" />
+              <label class="field-label" for="pbi-secret-input">Client Secret</label>
+              <input id="pbi-secret-input" type="password" placeholder="Client secret value..." autocomplete="off" />
+            </div>
+
+            <button id="pbi-load-workspaces-btn" type="button" class="btn btn-secondary full-width">Load Workspaces</button>
+
+            <div id="pbi-picker-box" class="stack-sm hidden">
+              <label class="field-label" for="pbi-workspace-select">Workspace</label>
+              <div class="select-wrap">
+                <select id="pbi-workspace-select"></select>
+              </div>
+              <label class="field-label" for="pbi-dataset-select">Semantic Model</label>
+              <div class="select-wrap">
+                <select id="pbi-dataset-select"></select>
+              </div>
+              <button id="pbi-connect-btn" type="button" class="btn btn-primary full-width">Connect Semantic Model</button>
+            </div>
+          </div>
+
+          <div id="tab-upload" class="tab-pane hidden">
+            <label id="drop-zone" class="drop-zone" for="pbix-file-input">
+              <input id="pbix-file-input" type="file" accept=".pbix" />
+              <svg class="drop-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="17 8 12 3 7 8"></polyline>
+                <line x1="12" y1="3" x2="12" y2="15"></line>
+              </svg>
+              <span id="file-pick-label">Click to choose or drop a .pbix file</span>
+            </label>
+            <button id="upload-pbix-btn" type="button" class="btn btn-primary full-width">Load Selected File</button>
+          </div>
+
+          <div id="pbix-feedback" class="feedback hidden"></div>
+
+          <div id="model-overview" class="model-overview hidden">
+            <div class="overview-header">
+              <strong id="loaded-file-name"></strong>
+              <span id="loaded-counts" class="muted"></span>
+            </div>
+            <details>
+              <summary>Inspect tables &amp; measures</summary>
+              <div id="model-details-list" class="details-list"></div>
+            </details>
+          </div>
+        </section>
+      </div>
+
+      <div class="setup-footer">
+        <span id="setup-readiness-text" class="muted">Save an API key and connect a Power BI model to continue.</span>
+        <button id="done-settings-btn" type="button" class="btn btn-primary" disabled>Continue to Chat</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="app-shell" class="app-shell hidden">
     <aside id="sidebar" class="sidebar">
       <div class="brand">
         <div class="brand-badge">
@@ -173,194 +389,6 @@
     </main>
   </div>
 
-  <!-- Settings Modal (holds Sections 1-4) -->
-  <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
-    <div class="modal-dialog">
-      <div class="modal-header">
-        <div>
-          <h2 id="settings-modal-title">Settings</h2>
-          <p class="modal-subtitle">Configure your AI provider, privacy mode, Power BI file, and notes</p>
-        </div>
-        <button id="close-settings-btn" type="button" class="icon-btn" aria-label="Close settings">✕</button>
-      </div>
-
-      <div class="modal-body">
-        <section class="panel">
-          <div class="panel-title">
-            <span class="step-num">1</span> AI Provider &amp; Key
-          </div>
-          <label class="field-label" for="provider-select">Provider</label>
-          <div class="select-wrap">
-            <select id="provider-select">
-              <option value="groq">Groq (Free, No Card, Fast)</option>
-              <option value="openrouter">OpenRouter (:free, No Card)</option>
-              <option value="gemini">Google Gemini (Free Tier)</option>
-              <option value="ollama">Local Ollama (Offline, Free)</option>
-            </select>
-          </div>
-          <div id="provider-hint" class="muted hint-text"></div>
-
-          <div id="key-saved-view" class="hidden stack-sm">
-            <div class="status-pill status-ok">
-              <span class="dot"></span>
-              <span id="saved-key-text">Saved in .env (<strong id="masked-key-label"></strong>)</span>
-            </div>
-            <button id="change-key-btn" type="button" class="btn btn-secondary btn-sm">Change API Key</button>
-          </div>
-
-          <div id="key-edit-view" class="stack-sm">
-            <input
-              id="api-key-input"
-              type="password"
-              placeholder="Paste API key..."
-              autocomplete="off"
-            />
-            <label id="save-env-row" class="checkbox-row">
-              <input id="save-env-checkbox" type="checkbox" checked />
-              <span>Remember in local .env file</span>
-            </label>
-            <div class="btn-row">
-              <button id="save-key-btn" type="button" class="btn btn-primary">Save &amp; Connect</button>
-              <button id="cancel-key-btn" type="button" class="btn btn-secondary hidden">Cancel</button>
-            </div>
-          </div>
-          <div id="key-feedback" class="feedback hidden"></div>
-        </section>
-
-        <section class="panel">
-          <div class="panel-title">
-            <span class="step-num">2</span> Model &amp; Privacy
-          </div>
-          <label class="field-label" for="model-select">Model</label>
-          <div class="inline-group">
-            <div class="select-wrap flex-1">
-              <select id="model-select"></select>
-            </div>
-            <button id="refresh-models-btn" type="button" class="btn btn-secondary btn-sm" title="Refresh models">
-              Refresh
-            </button>
-          </div>
-
-          <label class="field-label">Data privacy mode</label>
-          <div class="radio-stack">
-            <label class="radio-card">
-              <input type="radio" name="privacy_mode" value="schema_only" checked />
-              <div>
-                <div class="radio-title">Private mode (Schema-only to AI)</div>
-                <div class="radio-desc">Queries still return real numbers, without sending raw data rows to AI</div>
-              </div>
-            </label>
-            <label class="radio-card">
-              <input type="radio" name="privacy_mode" value="full_summary" />
-              <div>
-                <div class="radio-title">Full summary</div>
-                <div class="radio-desc">Send query result to AI</div>
-              </div>
-            </label>
-          </div>
-        </section>
-
-        <section class="panel">
-          <div class="panel-title">
-            <span class="step-num">3</span> Power BI Model
-          </div>
-          <div class="tab-bar">
-            <button type="button" class="tab-btn active" data-tab="upload">Upload .pbix</button>
-            <button type="button" class="tab-btn" data-tab="pbi">Power BI Service</button>
-            <button type="button" class="tab-btn" data-tab="path">Local Path</button>
-          </div>
-
-          <div id="tab-upload" class="tab-pane active">
-            <label id="drop-zone" class="drop-zone" for="pbix-file-input">
-              <input id="pbix-file-input" type="file" accept=".pbix" />
-              <svg class="drop-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                <polyline points="17 8 12 3 7 8"></polyline>
-                <line x1="12" y1="3" x2="12" y2="15"></line>
-              </svg>
-              <span id="file-pick-label">Click to choose or drop a .pbix file</span>
-            </label>
-            <button id="upload-pbix-btn" type="button" class="btn btn-primary full-width">Load Selected File</button>
-          </div>
-
-          <div id="tab-pbi" class="tab-pane hidden">
-            <div id="pbi-env-banner" class="stack-sm hidden">
-              <div class="status-pill status-ok">
-                <span class="dot"></span>
-                <span>Using server Azure credentials (<strong id="pbi-masked-client"></strong>)</span>
-              </div>
-              <button id="pbi-override-btn" type="button" class="btn btn-secondary btn-sm">Use different Azure app</button>
-            </div>
-
-            <div id="pbi-creds-box" class="stack-sm">
-              <label class="field-label" for="pbi-tenant-input">Tenant ID</label>
-              <input id="pbi-tenant-input" type="text" placeholder="Directory (tenant) ID..." autocomplete="off" />
-              <label class="field-label" for="pbi-client-input">Client ID</label>
-              <input id="pbi-client-input" type="text" placeholder="Application (client) ID..." autocomplete="off" />
-              <label class="field-label" for="pbi-secret-input">Client Secret</label>
-              <input id="pbi-secret-input" type="password" placeholder="Client secret value..." autocomplete="off" />
-            </div>
-
-            <button id="pbi-load-workspaces-btn" type="button" class="btn btn-secondary full-width">Load Workspaces</button>
-
-            <div id="pbi-picker-box" class="stack-sm hidden">
-              <label class="field-label" for="pbi-workspace-select">Workspace</label>
-              <div class="select-wrap">
-                <select id="pbi-workspace-select"></select>
-              </div>
-              <label class="field-label" for="pbi-dataset-select">Semantic Model</label>
-              <div class="select-wrap">
-                <select id="pbi-dataset-select"></select>
-              </div>
-              <button id="pbi-connect-btn" type="button" class="btn btn-primary full-width">Connect Semantic Model</button>
-            </div>
-          </div>
-
-          <div id="tab-path" class="tab-pane hidden">
-            <input
-              id="pbix-path-input"
-              type="text"
-              placeholder="C:\path\to\report.pbix"
-            />
-            <button id="load-path-btn" type="button" class="btn btn-primary full-width">Load from Path</button>
-          </div>
-
-          <label id="on-disk-row" class="checkbox-row">
-            <input id="on-disk-checkbox" type="checkbox" />
-            <span>Low memory mode (for large .pbix files)</span>
-          </label>
-          <div id="pbix-feedback" class="feedback hidden"></div>
-
-          <div id="model-overview" class="model-overview hidden">
-            <div class="overview-header">
-              <strong id="loaded-file-name"></strong>
-              <span id="loaded-counts" class="muted"></span>
-            </div>
-            <details>
-              <summary>Inspect tables &amp; measures</summary>
-              <div id="model-details-list" class="details-list"></div>
-            </details>
-          </div>
-        </section>
-
-        <section class="panel">
-          <div class="panel-title">
-            <span class="step-num">4</span> Output Instructions &amp; Business Notes
-          </div>
-          <textarea
-            id="glossary-input"
-            rows="3"
-            placeholder="Example: Keep answers under 4 bullets. Show currency in USD. Revenue = SUM(Sales[NetAmount])."
-          ></textarea>
-        </section>
-      </div>
-
-      <div class="modal-footer">
-        <button id="done-settings-btn" type="button" class="btn btn-primary">Done</button>
-      </div>
-    </div>
-  </div>
-
   <!-- Pinned Insights Modal -->
   <div id="pins-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pins-modal-title">
     <div class="modal-dialog modal-dialog-wide">
@@ -382,41 +410,9 @@
     </div>
   </div>
 
-  <!-- Team Login Modal (shown only when APP_PASSWORD is set) -->
-  <div id="login-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="login-modal-title">
-    <div class="modal-dialog" style="max-width: 420px;">
-      <div class="modal-header">
-        <div>
-          <h2 id="login-modal-title">Team Sign In</h2>
-          <p id="login-modal-subtitle" class="modal-subtitle">Sign in to open your private Power BI workspace</p>
-        </div>
-      </div>
-      <form id="login-form" class="modal-body">
-        <div id="login-username-row" class="stack-sm">
-          <label class="field-label" for="login-username-input">Username</label>
-          <input
-            id="login-username-input"
-            type="text"
-            placeholder="Enter username..."
-            autocomplete="username"
-          />
-        </div>
-        <label class="field-label" for="login-password-input">Password</label>
-        <input
-          id="login-password-input"
-          type="password"
-          placeholder="Enter password..."
-          autocomplete="current-password"
-        />
-        <div id="login-feedback" class="feedback hidden"></div>
-        <button id="login-submit-btn" type="submit" class="btn btn-primary full-width">Unlock Chatbot</button>
-      </form>
-    </div>
-  </div>
-
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
-  <script src="/static/app.js?v=16"></script>
+  <script src="/static/app.js?v=17"></script>
 </body>
 </html>
